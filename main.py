@@ -19,6 +19,7 @@ from tradingapi_a.mticker import MTicker
 from hma_strategy import HMAStrategy
 from ema_strategy import EMAStrategy
 from hma_ema_strategy import HMAEMAStrategy
+from supertrend_strategy import SupertrendStrategy
 
 # Logging Setup
 logging.basicConfig(
@@ -367,7 +368,8 @@ def main():
         print("1. HMA Crossover (Heikin Ashi)")
         print("2. EMA Crossover (Heikin Ashi)")
         print("3. HMA-EMA Crossover (Heikin Ashi)")
-        choice = input(f"Select Strategy for {symbol} (1/2/3): ").strip()
+        print("4. Supertrend Strategy (3 min)")
+        choice = input(f"Select Strategy for {symbol} (1/2/3/4): ").strip()
         
         StrategyClass = None
         s_type_name = ""
@@ -380,6 +382,9 @@ def main():
         elif choice == '3':
             StrategyClass = HMAEMAStrategy
             s_type_name = "HMA_EMA"
+        elif choice == '4':
+            StrategyClass = SupertrendStrategy
+            s_type_name = "Supertrend"
         else:
             log.error(f"Invalid choice '{choice}' for {symbol}. Skipping.")
             continue

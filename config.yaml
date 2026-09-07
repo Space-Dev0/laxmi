@@ -21,9 +21,15 @@ defaults:
   hma_period: 20
   ema_period: 5
 
+  #For Supertrend Strategy (3 min)
+  supertrend_period: 10
+  supertrend_multiplier: 3.0
+  supertrend_reversal: true
+  supertrend_use_ha: false
+
   sl_percentage: 1.0
   tp_percentage: 2.0
-  interval_minute: 1
+  interval_minute: 3
   quantity: 1
   order_type: "MARKET"
   limit_buffer_percentage: 0.1 # Percentage to add/subtract from limit price for better fill
@@ -33,5 +39,5 @@ defaults:
   confirmation_candles: 0
 
 instances:
-  - symbol: "VBL25DECFUT"
+  - symbol: "VBL26SEPFUT"
     lots: 1
