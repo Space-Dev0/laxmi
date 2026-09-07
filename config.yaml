@@ -39,5 +39,18 @@ defaults:
   confirmation_candles: 0
 
 instances:
-  - symbol: "VBL26SEPFUT"
+  # Top 3 Buy Stocks (from Super F&O Buy Screener)
+  - symbol: "BOSCHLTD26SEPFUT"
+    lots: 1
+  - symbol: "SUPREMEIND26SEPFUT"
+    lots: 1
+  - symbol: "NAM-INDIA26SEPFUT"
+    lots: 1
+
+  # Top 3 Sell Stocks (from Super F&O Sell Screener)
+  - symbol: "OFSS26SEPFUT"
+    lots: 1
+  - symbol: "BAJAJ-AUTO26SEPFUT"
+    lots: 1
+  - symbol: "ULTRACEMCO26SEPFUT"
     lots: 1
