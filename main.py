@@ -20,6 +20,7 @@ from hma_strategy import HMAStrategy
 from ema_strategy import EMAStrategy
 from hma_ema_strategy import HMAEMAStrategy
 from supertrend_strategy import SupertrendStrategy
+from chartink_screener_strategy import ChartinkScreenerStrategy
 
 # Logging Setup
 logging.basicConfig(
@@ -211,28 +212,25 @@ def on_noreconnect(ws):
     log.critical("WebSocket Max Reconnection Attempts Reached. Exiting.")
     sys.exit(1)
 
-def start_websocket_thread(api_key, access_token):
+def init_websocket(api_key, access_token):
     global M_TICKER
-    # Defined in sdk config usually, or hardcoded based on doc
     WS_URL = "wss://ws.mstock.trade" 
-    
-    # Run blocking connect in this thread
-    # Enabling reconnection with generous limits
-    # reconnect_max_tries=300 (approx 300 * 60s max delay could cover hours, but delay ramps up)
-    # reconnect_max_delay=60 (max wait between retries is 60s)
     M_TICKER = MTicker(api_key, access_token, WS_URL, 
                        reconnect=True, 
                        reconnect_max_tries=300, 
                        reconnect_max_delay=60)
-    
     M_TICKER.on_ticks = on_ticks
     M_TICKER.on_connect = on_connect
     M_TICKER.on_close = on_close
     M_TICKER.on_error = on_error
     M_TICKER.on_reconnect = on_reconnect
     M_TICKER.on_noreconnect = on_noreconnect
-    
-    # Run blocking connect in this thread
+    return M_TICKER
+
+def start_websocket_thread(api_key, access_token):
+    global M_TICKER
+    if not M_TICKER:
+        init_websocket(api_key, access_token)
     M_TICKER.connect()
 
 
@@ -241,7 +239,7 @@ def strategy_monitor_loop():
     log.info("Strategy Monitor background thread started.")
     while True:
         try:
-            for strat in STRATEGIES.values():
+            for strat in list(set(STRATEGIES.values())):
                 strat.check_eod()
             time.sleep(10)
         except Exception as e:
@@ -333,7 +331,49 @@ def main():
     # We first group symbols by exchange to batch calls to get_token_map if needed, 
     # or just handle correctly if get_token_map can handle one exchange at a time.
     
-    # Helper to get exchange for an instance
+    # 4. Mode Selection
+    print("\n================ Trading Mode Selection ================")
+    print("1. Standard Symbol-Based Strategies (HMA / EMA / Supertrend on config instances)")
+    print("2. Chartink Super+ Intraday Scanner Strategy (Auto-Scan & Buy Top 10 from Screener)")
+    mode_choice = input("Select Mode (1/2, default 1): ").strip()
+
+    if mode_choice == '2':
+        log.info("--- Starting in Chartink Intraday Screener Mode ---")
+        chartink_cfg = config.get('chartink_strategy', {})
+        chartink_strat = ChartinkScreenerStrategy(mconnect, ticker_obj=None, instrument_csv="instrument_master.csv", **chartink_cfg)
+        
+        # Add strategy reference to STRATEGIES map
+        STRATEGIES[-1] = chartink_strat
+
+        # Wait for entry time if configured
+        entry_time_str = chartink_cfg.get('entry_time', '09:20')
+        if entry_time_str:
+            wait_for_start_time(entry_time_str)
+
+        # Initialize WebSocket ticker object and pass to strategy
+        init_websocket(api_set['api_key'], access_token)
+        chartink_strat.set_ticker(M_TICKER)
+
+        # Start Background Scanner loop
+        chartink_strat.start_scanner(STRATEGIES)
+
+        # Start Monitor Thread for EOD
+        monitor_thread = threading.Thread(target=strategy_monitor_loop, daemon=True)
+        monitor_thread.start()
+
+        # Run WebSocket in Main Thread (blocking)
+        log.info("Starting WebSocket in Main Thread...")
+        try:
+            start_websocket_thread(api_set['api_key'], access_token)
+        except KeyboardInterrupt:
+            log.info("Shutdown Signal received.")
+            chartink_strat.stop_scanner()
+            if M_TICKER:
+                M_TICKER.close()
+            sys.exit(0)
+        return
+
+    # 4. Map Tokens (Group by Exchange to optimize)
     def get_exch(inst):
         return inst.get('exchange', defaults.get('exchange', 'NFO'))
 

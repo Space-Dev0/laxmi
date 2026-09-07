@@ -38,6 +38,22 @@ defaults:
   square_off_time: "15:15"
   confirmation_candles: 0
 
+chartink_strategy:
+  screener_url: "https://chartink.com/screener/super-528602451"
+  exchange: "NSE"
+  product_type: "MIS"
+  order_type: "MARKET"
+  quantity: 1
+  sl_percentage: 1.0
+  tp_percentage: 2.0
+  trailing_sl_percentage: 0.5
+  link_refresh_period: 60       # in seconds
+  entry_time: "09:20"
+  exit_time: "15:15"
+  max_open_positions: 5
+  max_trades_per_day: 10
+  limit_buffer_percentage: 0.1
+
 instances:
   # Top 3 Buy Stocks (from Super F&O Buy Screener)
   - symbol: "BOSCHLTD26SEPFUT"
