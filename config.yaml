@@ -41,18 +41,24 @@ defaults:
 chartink_strategy:
   screener_url: "https://chartink.com/screener/super-528602451"
   exchange: "NSE"
-  product_type: "MIS"
+  product_type: "MIS"            # Default starting product if cascade is not used
+  product_cascade: ["MIS", "MTF", "CNC"] # Buy cascade: MIS -> MTF -> CNC (Delivery)
   order_type: "MARKET"
   quantity: 1
-  sl_percentage: 1.0
-  tp_percentage: 2.0
-  trailing_sl_percentage: 0.5
-  link_refresh_period: 60       # in seconds
+  sl_percentage: 1.5             # Initial Stoploss % below entry
+  tp_percentage: 3.0             # Target Profit % above entry
+  trailing_sl_percentage: 0.5    # Trailing SL % to follow market peak
+  move_sl_to_cost_at_pct: 1.0    # Once profit reaches this %, move SL to entry cost (breakeven lock)
+  rate_poll_interval: 5          # Secondary REST polling interval in seconds for safety net
+  reconcile_broker_positions: true # Reconcile open positions with broker net_position API
+  eod_squareoff_delivery: false  # Auto square-off MTF/CNC at 15:15? false = keep overnight, true = close all
+  link_refresh_period: 60        # in seconds
   entry_time: "09:20"
   exit_time: "15:15"
-  max_open_positions: 5
-  max_trades_per_day: 10
+  max_open_positions: 05
+  max_trades_per_day: 20
   limit_buffer_percentage: 0.1
+  paper_trading: false           # Set to true to simulate orders (useful for testing)
 
 instances:
   # Top 3 Buy Stocks (from Super F&O Buy Screener)

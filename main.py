@@ -185,8 +185,8 @@ def on_connect(ws, response):
     log.info("WebSocket Connected.")
     ws.send_login_after_connect()
     
-    # Subscribe to all strategy tokens
-    tokens_to_sub = list(STRATEGIES.keys())
+    # Subscribe to all active positive strategy tokens
+    tokens_to_sub = [t for t in STRATEGIES.keys() if isinstance(t, int) and t > 0]
     if tokens_to_sub:
         log.info(f"Subscribing to tokens: {tokens_to_sub}")
         ws.subscribe(tokens_to_sub)
@@ -202,8 +202,8 @@ def on_connect(ws, response):
 def on_close(ws, code, reason):
     log.error(f"WebSocket Closed: {code} - {reason}")
 
-def on_error(ws, error):
-    log.error(f"WebSocket Error: {error}")
+def on_error(ws, code, reason=None, *args):
+    log.error(f"WebSocket Error: Code {code} - {reason}")
 
 def on_reconnect(ws, attempts_count):
     log.warning(f"WebSocket Reconnecting... Attempt: {attempts_count}")
@@ -332,18 +332,33 @@ def main():
     # or just handle correctly if get_token_map can handle one exchange at a time.
     
     # 4. Mode Selection
-    print("\n================ Trading Mode Selection ================")
-    print("1. Standard Symbol-Based Strategies (HMA / EMA / Supertrend on config instances)")
-    print("2. Chartink Super+ Intraday Scanner Strategy (Auto-Scan & Buy Top 10 from Screener)")
-    mode_choice = input("Select Mode (1/2, default 1): ").strip()
+    mode_choice = None
+    duration_sec = None
+    
+    # Check CLI arguments
+    for i, arg in enumerate(sys.argv[1:], 1):
+        if arg in ['1', '2'] and mode_choice is None:
+            mode_choice = arg
+        elif arg in ['--mode', '-m'] and i < len(sys.argv) - 1:
+            mode_choice = sys.argv[i + 1]
+        elif arg == '--chartink':
+            mode_choice = '2'
+        elif arg in ['--duration', '-d'] and i < len(sys.argv) - 1:
+            try:
+                duration_sec = int(sys.argv[i + 1])
+            except ValueError:
+                pass
+
+    if not mode_choice:
+        print("\n================ Trading Mode Selection ================")
+        print("1. Standard Symbol-Based Strategies (HMA / EMA / Supertrend on config instances)")
+        print("2. Chartink Super+ Intraday Scanner Strategy (Auto-Scan & Buy Top 10 from Screener)")
+        mode_choice = input("Select Mode (1/2, default 1): ").strip()
 
     if mode_choice == '2':
         log.info("--- Starting in Chartink Intraday Screener Mode ---")
         chartink_cfg = config.get('chartink_strategy', {})
         chartink_strat = ChartinkScreenerStrategy(mconnect, ticker_obj=None, instrument_csv="instrument_master.csv", **chartink_cfg)
-        
-        # Add strategy reference to STRATEGIES map
-        STRATEGIES[-1] = chartink_strat
 
         # Wait for entry time if configured
         entry_time_str = chartink_cfg.get('entry_time', '09:20')
@@ -354,12 +369,35 @@ def main():
         init_websocket(api_set['api_key'], access_token)
         chartink_strat.set_ticker(M_TICKER)
 
+        # Register restored open positions into global dispatcher
+        for token_id in list(chartink_strat.positions.keys()):
+            STRATEGIES[token_id] = chartink_strat
+
         # Start Background Scanner loop
         chartink_strat.start_scanner(STRATEGIES)
 
         # Start Monitor Thread for EOD
         monitor_thread = threading.Thread(target=strategy_monitor_loop, daemon=True)
         monitor_thread.start()
+
+        # If a timed execution is requested, schedule shutdown
+        if duration_sec:
+            log.info(f"Strategy configured to run for {duration_sec}s ({duration_sec / 60:.1f} minutes)...")
+            def _timer_shutdown():
+                time.sleep(duration_sec)
+                log.info(f"Duration limit of {duration_sec}s reached. Initiating graceful shutdown...")
+                chartink_strat.stop_scanner()
+                if M_TICKER:
+                    M_TICKER.close()
+                try:
+                    from twisted.internet import reactor
+                    if reactor.running:
+                        reactor.callFromThread(reactor.stop)
+                except Exception:
+                    pass
+
+            timer_thread = threading.Thread(target=_timer_shutdown, daemon=True)
+            timer_thread.start()
 
         # Run WebSocket in Main Thread (blocking)
         log.info("Starting WebSocket in Main Thread...")
