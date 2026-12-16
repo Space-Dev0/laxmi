@@ -1,78 +1,271 @@
+# ==============================================================================
+#                       LAXMI ALGORITHMIC TRADING BOT
+#                         MAIN CONFIGURATION FILE
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# BROKER API SETTINGS (Mirae Asset mStock)
+# Authenticates Open API session. Session token is cached locally in
+# .cache/session_cache.json for 12 hours to avoid repeated OTP logins.
+# ------------------------------------------------------------------------------
 api_settings:
   api_key: "ZDZJJlh9L2Nrqs/z/mnsQxJGY1+X/EsQRs+sQjhj+Bw="
   username: "7007504878"
   password: "Ganpati@421"
 
+# ------------------------------------------------------------------------------
+# CHARTINK AUTHENTICATION SETTINGS
+# Login credentials & session management for Chartink real-time screener scans.
+# ------------------------------------------------------------------------------
+chartink_auth:
+  enabled: true
+  username: "megunjan@gmail.com"
+  password: "Gunjan@421"
+  ci_session: "eyJpdiI6Ik16andIUGh6SUxpdUxPT3RTY1lFbGc9PSIsInZhbHVlIjoidjJpRTIrZlJTSGlubjhIYys2bSttU3NuUWgyaGlyb1lQbGhwbW5jNG92Tkl6NEkvS2pHMzZvNEwzZEplbTBEa3Q4cTBmWVFHK3hZTnJrTnNxOTJZWmJOSk4zTSt2MkEyU0U4TmUwRGtOVi94TGFlMXJaMkxhc2ZSamlKL1Rpc1giLCJtYWMiOiI1YzQyNjkyYmVmNDc1ZDYxOTQ5MDVhNWJjYWQzZjJhOTgzNDAxMWM5Njk0MzIxMTI0NTMzYzFhOGU5NTA0Y2ViIiwidGFnIjoiIn0%3D"
+
+# ==============================================================================
+# MASTER INSTRUCTIONS & DEFAULT SETTINGS
+# ==============================================================================
+# >> General Guidelines
+# - Exchange                 : NSE, NFO
+# - Order Type               : Invest, Limit, IOC, BestBid
+# - Quantity With Hedge      : 1 Lot
+# - Quantity Naked           : 2 Lot
+# - Entry Period             : 9:30 AM to 2:30 PM
+# - Square-Off Time          : 3:15 PM
+# - Scan Link Refresh        : 120 sec
+# - Option Pick              : ITM-1 / ATM / OTM-1
+# - All Exit & Shutdown      : 20% Capital Loss
+# - Daily Loss Cap           : Stop after 3 Losses/Day (universal across S1/S2/S3)
+# - Max Hold Position        : 90 min below 2% profit
+# - Max ASK & BID Difference : 2.0%
+# - Max LTP Age              : 100 seconds
+# - Order Series             : Buy Call/Put then Buy/Sell Future
+# - Multi Order Placement Gap: 05 sec
+# - Manual Command Options   : Status, Scan, Long/Short, Buy/Sell, Pause/Exit
+#
+# >> Rotation Top to Bottom (whoever 1st met)
+# - 5min EMA(Close, 5) crosses below 5min EMA(High, 14)
+# - 5min EMA(Close, 5) crosses below 5min EMA(Close, 20)
+# - 5min EMA(Close, 5) crosses below 5min EMA(Low, 14)
+#
+# >> Rotation Bottom to Top (whoever 1st met)
+# - 5min EMA(Close, 5) crosses above 5min EMA(High, 14)
+# - 5min EMA(Close, 5) crosses above 5min EMA(Close, 20)
+# - 5min EMA(Close, 5) crosses above 5min EMA(Low, 14)
+#
+# >> Multi Lot Trailing
+# - Leg-1 Book = 15% & Runner Legs SL as entry * 1.10
+# - Leg-2 Book = 35% & Runner Legs SL as entry * 1.20
+# - Leg-3 Book = 50%
+#
+# >> Scan Link List (Pick Fresh Top 3)
+# - Call = https://chartink.com/screener/oi-10052048
+# - Put = https://chartink.com/screener/adx-1234568202
+# ==============================================================================
 defaults:
-  exchange: "NFO"
+  # General Guidelines
+  exchanges:
+    - "NSE"
+    - "NFO"
+  product_type: "INVEST"                # Order Type: Invest (NRML for F&O / CNC for Cash)
+  order_type: "LIMIT"                   # Order Type: Limit
+  order_validity: "IOC"                 # Order Validity: IOC
+  order_price_type: "BEST_BID"          # Execution Price: BestBid
+  quantity_with_hedge_lots: 1           # 1 Lot when hedged
+  quantity_naked_lots: 2                # 2 Lots when naked
+  entry_start_time: "09:45"             # Entry period start: 9:30 AM IST
+  entry_cutoff_time: "14:30"            # Entry period end: 2:30 PM IST
+  square_off_time: "15:15"              # Square-off time: 3:15 PM IST
+  scan_refresh_seconds: 120             # Scan link refresh interval: 120 seconds
+  option_pick_strikes:                  # Option Pick: ITM-1 / ATM / OTM-1
+    - "ITM1"
+    - "ATM"
+    - "OTM1"
+  max_capital_loss_pct: 20.0            # All exit & shutdown at 20% Capital Loss
+  shutdown_on_max_capital_loss: true
+  max_losses_per_day: 03                # Universal Rule: Stop new entries/rotations after 3 losses/day (0 = disabled)
+  max_hold_minutes: 90                  # Max hold position: 90 min if below 2% profit
+  min_hold_continue_profit_pct: 2.0
+  max_ask_bid_diff_pct: 2.0             # Max ASK & BID difference: 2.0%
+  max_ltp_age_seconds: 100              # Max LTP Age: 100 seconds
+  order_series:                         # Order Series: Buy Call/Put then Buy/Sell Future
+    - "BUY_OPTION_HEDGE"
+    - "TRADE_FUTURE"
+  multi_order_gap_seconds: 5            # Multi-order placement gap: 05 seconds
+  paper_trading: false                  # LIVE broker orders by default (use --paper or 'paper on' to simulate)
+  manual_commands:                      # Manual Command Options
+    - "status"
+    - "scan"
+    - "long"
+    - "short"
+    - "buy"
+    - "sell"
+    - "pause"
+    - "exit"
 
-  #For Short-Long EMA crossover
-  short_ema: 20
-  long_ema: 30
-  
-  #For Short-Long HMA crossover
-  hma_short_period: 30
-  hma_long_period: 50
-  
-  # #For HMA-Price Crossover
-  # hma_price_period: 30
-  
-  #For HMA-EMA crossover
-  hma_period: 20
-  ema_period: 5
+  # Rotation Rules (5-min EMA, trigger whichever condition is met first)
+  rotation_rules:
+    timeframe_minutes: 5
+    trigger_mode: "FIRST_MET"           # Whoever 1st met
+    fast_ema:
+      source: "close"
+      period: 5
+    top_to_bottom_cross_below:          # 5m EMA(Close, 5) crosses below any of:
+      - source: "high"
+        period: 14
+      - source: "close"
+        period: 20
+      - source: "low"
+        period: 14
+    bottom_to_top_cross_above:          # 5m EMA(Close, 5) crosses above any of:
+      - source: "high"
+        period: 14
+      - source: "close"
+        period: 20
+      - source: "low"
+        period: 14
 
-  #For Supertrend Strategy (3 min)
-  supertrend_period: 10
-  supertrend_multiplier: 3.0
-  supertrend_reversal: true
-  supertrend_use_ha: false
+  # Multi-Lot Trailing Profit & SL Ratchet
+  multi_lot_trailing:
+    leg_1:
+      book_profit_pct: 15.0             # Leg-1 Book at +15%
+      runner_sl_multiplier: 1.10        # Runner legs SL moved to entry * 1.10
+    leg_2:
+      book_profit_pct: 35.0             # Leg-2 Book at +35%
+      runner_sl_multiplier: 1.20        # Runner legs SL moved to entry * 1.20
+    leg_3:
+      book_profit_pct: 50.0             # Leg-3 Book at +50%
 
-  sl_percentage: 1.0
-  tp_percentage: 2.0
-  interval_minute: 3
-  quantity: 1
-  order_type: "MARKET"
-  limit_buffer_percentage: 0.1 # Percentage to add/subtract from limit price for better fill
-  product_type: "NRML"
-  start_time: "9:29"
-  square_off_time: "15:15"
-  confirmation_candles: 0
+  # Chartink Scan Link List (Pick Fresh Top 3)
+  scanner:
+    refresh_interval_seconds: 120
+    pick_fresh_top_n: 3
+    call_links:                         # Activated when NIFTY 5m EMA(Close,5) > EMA(Close,25)
+      - "https://chartink.com/screener/oi-10052048"
+    put_links:                          # Activated when NIFTY 5m EMA(Close,5) < EMA(Close,25)
+      - "https://chartink.com/screener/adx-1234568202"
+    links:                              # Legacy fallback if call_links is omitted
+      - "https://chartink.com/screener/oi-10052048"
 
-chartink_strategy:
-  screener_url: "https://chartink.com/screener/super-528602451"
-  exchange: "NSE"
-  product_type: "MIS"            # Default starting product if cascade is not used
-  product_cascade: ["MIS", "MTF", "CNC"] # Buy cascade: MIS -> MTF -> CNC (Delivery)
-  order_type: "MARKET"
-  quantity: 1
-  sl_percentage: 1.5             # Initial Stoploss % below entry
-  tp_percentage: 3.0             # Target Profit % above entry
-  trailing_sl_percentage: 0.5    # Trailing SL % to follow market peak
-  move_sl_to_cost_at_pct: 1.0    # Once profit reaches this %, move SL to entry cost (breakeven lock)
-  rate_poll_interval: 5          # Secondary REST polling interval in seconds for safety net
-  reconcile_broker_positions: true # Reconcile open positions with broker net_position API
-  eod_squareoff_delivery: false  # Auto square-off MTF/CNC at 15:15? false = keep overnight, true = close all
-  link_refresh_period: 60        # in seconds
-  entry_time: "09:20"
-  exit_time: "15:15"
-  max_open_positions: 05
-  max_trades_per_day: 20
-  limit_buffer_percentage: 0.1
-  paper_trading: false           # Set to true to simulate orders (useful for testing)
+# ==============================================================================
+# STRATEGY 1: AUTO CALL / PUT FROM DUAL SCAN LINKS [DYNAMIC_PHASE EXIT]
+# ==============================================================================
+# - NIFTY 5m Filter    : EMA(Close,5) > EMA(Close,25)         -> Activate Call Link & buy CE
+#                        EMA(Close,5) < EMA(Close,25)*(1-0.05%)-> Activate Put Link & buy PE
+# - Look at Top 3 fresh scrips from active scan link (max 2 open positions)
+# - Fresh Entry Window : CE 09:45–11:00 AM | PE 09:45–10:30 AM IST
+# - Strike & Capital   : ATM Call/Put fitting <= Rs. 25,000 per lot
+#                        (total cap = 25,000 * lots_per_position)
+# - Entry              : 5m Stock ADX(14) rising (`require_rising_adx: true`, slope > 0 vs 3 bars),
+#                        Stock ADX < 40.0 (`max_entry_adx`), Stock ATR% >= 0.25% (`min_entry_atr_pct`)
+#                        Scale 2 / 3 / 4 lots via Stock + NIFTY ADX/ATR% (`lots_per_position: 3` base), Max 2 open
+# - Hedge Trigger      : Buy OTM-1 opposite option (PE for Call / CE for Put) if bought
+#                        option premium drops >= 12.5% from entry (LTP <= entry_price * 0.875)
+# - Profit Target      : 1 Lot -> +60% final exit
+#                        >1 Lots -> defaults.multi_lot_trailing (+15%/1.10x, +35%/1.20x, +50%) + 60% runner target
+# - Rotation / Exits   : DYNAMIC_PHASE + EXIT_ON_FIRST_ROTATION (no #2 re-entries)
+#                        * Initial 60 min or if not in profit -> CE exits L14, PE exits H14
+#                        * After 60 min and in profit          -> CE exits H14/C20/L14, PE exits L14/C20/H14
+# - Hold Rule          : Applies 90 min below 2% profit exit rule (when stage == 0)
+# ==============================================================================
+strategy_1_auto_call:
+  enabled: true
+  finalized: true
+  look_top_n: 3                         # Focus strictly on Top 3 leaders (MAX-5 profit upgrade)
+  fresh_entry_start_time: "09:45"
+  ce_fresh_entry_cutoff_time: "11:00"   # Call fresh entries allowed 09:45-11:00 IST (OPT_D)
+  pe_fresh_entry_cutoff_time: "10:30"   # Put fresh entries allowed 09:45-10:30 IST
+  fresh_entry_cutoff_time: "14:30"
+  nifty_regime_filter_enabled: true     # CE if NIFTY 5m EMA(C,5) > EMA(C,25); PE if below by buffer
+  nifty_regime_symbol: "NIFTY"
+  nifty_fast_ema_period: 5
+  nifty_slow_ema_period: 25
+  nifty_bearish_buffer_pct: 0.05        # Require EMA(5) >= 0.05% below EMA(25) before activating PE
+  initial_option_type: "CE"             # Fallback if nifty_regime_filter_enabled is false
+  option_strike_order:                  # Strict ATM-only (best PF & lowest DD across 10 sessions)
+    - "ATM"
+  lots_per_position: 3                  # Base lots (used for standard setups; scaled 2/3/4 when adx_lot_scaling is true)
+  max_open_positions: 3
+  max_capital_per_lot: 25000.0          # Capital limit per lot (total cap = 25,000 * scaled lots)
+  require_rising_adx: true              # C2/D2: Fresh entry requires Stock 5m ADX(14) > ADX 3 bars (15m) ago
+  adx_slope_bars: 3                     # Lookback bars on 5m timeframe for rising ADX check
+  max_entry_adx: 40.0                   # Anti-exhaustion cap: skip fresh entries when Stock 5m ADX(14) >= 40
+  min_entry_atr_pct: 0.25               # Volatility floor: skip fresh entries when Stock 5m ATR(14)% < 0.25%
+  adx_lot_scaling: true                 # C2/D6: Scale lots (2 / 3 / 4) by Stock & NIFTY 5m ADX/ATR%
+  adx_lot_min_lots: 2                   # 2 lots when Stock ATR% < 0.20% or Stock ADX >= 38
+  adx_lot_max_lots: 4                   # 4 lots when Stock ATR% >= 0.25%, Stock ADX < 38, and NIFTY ADX >= 28 or ATR% >= 0.14%
+  lot_scale_high_atr_pct: 0.25
+  lot_scale_low_atr_pct: 0.20
+  lot_scale_max_stock_adx: 38.0
+  lot_scale_nifty_adx: 28.0
+  lot_scale_nifty_atr_pct: 0.14
+  lot_scale_min_nifty_adx: 20.0         # Downgrade to 2 lots when NIFTY 5m ADX(14) < 20 (choppy market)
+  hedge_enabled: true
+  hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Trigger when Call/Put LTP drops >= 12.5% from entry
+  hedge_trigger_drop_pct: 12.5
+  hedge_option_type: "PE"
+  hedge_otm_depth: 1                    # OTM-1 Put hedge
+  hedge_lots: 1
+  profit_target_pct: 60.0
+  exit_on_first_rotation: true
+  reentry_on_crossover: false           # OPT_D: No #2 re-entries after crossover exit
+  max_reentries_per_symbol: 1           # Max crossover re-entries per scrip per day
+  reentry_cooldown_minutes: 10          # Wait at least 10 min after bearish exit before re-entry
+  reentry_blackout_start_time: "11:30"  # No re-entry between 11:30 AM and 1:00 PM IST
+  reentry_blackout_end_time: "13:00"
+  reentry_cutoff_time: "14:30"          # No new re-entries after 2:30 PM IST
+  rotation_enabled: true
+  rotation_signal_source: "UNDERLYING_FUTURE"
+  rotation_mode: "EXIT_ON_FIRST_ROTATION"  # OPT_D: Exit cleanly on crossover without re-entry
+  exit_trigger_mode: "DYNAMIC_PHASE"    # <60m or <=0%: CE->L14 / PE->H14; >=60m & >0%: FIRST_MET (H14/C20/L14)
+  exit_tighten_after_minutes: 60        # Switch to tight FIRST_MET exit after 60m when in profit
+  apply_max_hold_rule: true             # Uses defaults.max_hold_minutes (90m < 2% profit)
 
-instances:
-  # Top 3 Buy Stocks (from Super F&O Buy Screener)
-  - symbol: "BOSCHLTD26SEPFUT"
-    lots: 1
-  - symbol: "SUPREMEIND26SEPFUT"
-    lots: 1
-  - symbol: "NAM-INDIA26SEPFUT"
-    lots: 1
+# ==============================================================================
+# STRATEGY 2: MANUAL CALL / PUT ROTATION
+# ==============================================================================
+# - Manual Command     : Buy Call <SCRIP> / Buy Put <SCRIP>
+# - Entry              : Buy ATM Call (CE) or ATM Put (PE)
+# - Rotation           : Keep rotating Call <-> Put on same underlying future's
+#                        5m EMA crossover (Bearish -> Put, Bullish -> Call)
+# ==============================================================================
+strategy_2_manual_option:
+  enabled: true
+  entry_mode: "MANUAL"                  # Commands: buy call <SCRIP>, buy put <SCRIP>
+  option_strike: "ATM"
+  lots: 2                               # Defaults to defaults.quantity_naked_lots (2 Lots)
+  rotation_enabled: true
+  rotation_signal_source: "UNDERLYING_FUTURE"
+  rotation_mode: "BOTH_WAY_REVERSAL"    # Switch Call <-> Put on future 5m EMA crossover
+  apply_max_hold_rule: false
 
-  # Top 3 Sell Stocks (from Super F&O Sell Screener)
-  - symbol: "OFSS26SEPFUT"
-    lots: 1
-  - symbol: "BAJAJ-AUTO26SEPFUT"
-    lots: 1
-  - symbol: "ULTRACEMCO26SEPFUT"
-    lots: 1
+# ==============================================================================
+# STRATEGY 3: HEDGE POSITION (MANUAL LONG / SHORT + FUTURE ROTATION)
+# ==============================================================================
+# - Manual Command     : Long <SCRIP> / Short <SCRIP>
+# - Order Series       : Buy 1st Leg Option Hedge -> Wait 5s -> Trade 2nd Leg Future
+#     * Long <SCRIP>   : Buy ITM-1 Put (PE), then BUY Current Month Future
+#     * Short <SCRIP>  : Buy ITM-1 Call (CE), then SELL Current Month Future
+# - Rotation           : Keep original ITM-1 hedge open; rotate ONLY 2nd leg
+#                        (Future Long <-> Short) on 5m EMA crossover
+# ==============================================================================
+strategy_3_hedge_position:
+  enabled: true
+  entry_mode: "MANUAL"                  # Commands: long <SCRIP>, short <SCRIP>
+  lots: 1                               # Defaults to defaults.quantity_with_hedge_lots (1 Lot)
+  order_series:
+    - "BUY_OPTION_HEDGE"
+    - "TRADE_FUTURE"
+  multi_order_gap_seconds: 5
+  hedge_itm_depth: 1                    # ITM-1 Option Hedge
+  long_hedge_option_type: "PE"          # Long -> ITM-1 Put + Buy Future
+  short_hedge_option_type: "CE"         # Short -> ITM-1 Call + Sell Future
+  keep_original_hedge_on_rotation: true # Keep initial ITM-1 hedge open across future flips
+  future_expiry_mode: "CURRENT_MONTH"
+  rotation_enabled: true
+  rotation_leg: "FUTURE_ONLY"           # Rotate only the 2nd leg (Future)
+  rotation_mode: "LONG_SHORT_REVERSAL"  # Flip Future Long <-> Short on 5m EMA crossover
+  apply_max_hold_rule: false
+
+

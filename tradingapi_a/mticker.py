@@ -611,11 +611,11 @@ class MTicker(object):
                 # Quote mode for non indices
                 elif len(packet) == 44:
                     mode = self.MODE_QUOTE
-                # Full mode for non indices  
-                elif len(packet) == 184:
+                # Full mode for non indices (standard 184 or modern 200 bytes)
+                elif len(packet) in [184, 200] or len(packet) >= 184:
                     mode = self.MODE_FULL
                 
-                if len(packet) == 44 or len(packet) == 184:
+                if len(packet) >= 44:
                     # Check requested mode for this token
                     requested_mode = self.subscribed_tokens.get(instrument_token, mode)
                     
@@ -665,9 +665,9 @@ class MTicker(object):
                             except Exception as e:
                                 d["last_traded_timestamp"] = None
 
-                            d["open_interest"]=self._unpack_int(packet,48,52)/divisor,
-                            d["open_interest_high"]=self._unpack_int(packet,52,56)/divisor,
-                            d["open_interest_low"]=self._unpack_int(packet,56,60)/divisor,
+                            d["open_interest"]=self._unpack_int(packet,48,52)/divisor
+                            d["open_interest_high"]=self._unpack_int(packet,52,56)/divisor
+                            d["open_interest_low"]=self._unpack_int(packet,56,60)/divisor
                             try:
                                 d["exchange_timestamp"] = self.convert_from_unix_timestamp(self._unpack_int(packet, 60, 64)).strftime("%Y-%m-%dT%I:%M:%S%p")
                             except Exception as e:
@@ -678,14 +678,14 @@ class MTicker(object):
                             if (d["ohlc"]["close"] != 0):
                                 d["change"] = (d["last_price"] - d["ohlc"]["close"]) * 100 / d["ohlc"]["close"]
 
-                            # Parse full mode depth data
-                            if len(packet) == 184 and requested_mode == self.MODE_FULL:
+                            # Parse full mode depth data (first 5 bids and 5 asks: 64 to 184)
+                            if len(packet) >= 184 and requested_mode == self.MODE_FULL:
                                 depth = {
                                         "bid": [],
                                         "ask": []
                                     }
                                 
-                                for i,p in enumerate(range(64, len(packet), 12)):
+                                for i,p in enumerate(range(64, min(184, len(packet)), 12)):
                                     if p + 12 <= len(packet):
                                         depth["ask" if i >= 5 else "bid"].append({
                                             "quantity": self._unpack_int(packet, p, p + 4) if len(packet[p: p + 4]) == 4 else 0,

@@ -39,3 +39,8 @@ dependencies = [
     "urllib3==2.2.3",
     "zope-interface==7.1.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+norecursedirs = ["scratch", ".venv", ".gemini"]
+

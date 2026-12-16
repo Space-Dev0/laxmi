@@ -10,11 +10,14 @@ from urllib.parse import urljoin
 
 #Creating Default Log file for API
 default_log = logging.getLogger("mconnect.log")
-default_log.addHandler(logging.FileHandler("mconnect.log", mode='a'))
+default_log.propagate = False
+_fh = logging.FileHandler("mconnect.log", mode='a')
+_fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+default_log.addHandler(_fh)
 
 class MConnect:
     
-    _default_timeout = 7
+    _default_timeout = 15
     
     def __init__(self,api_key=None,access_Token=None,pool=None,timeout=None,debug=True,logger=default_log,disable_ssl=True): 
         self.api_key=api_key
@@ -63,7 +66,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e 
         return login_response
     
@@ -89,7 +92,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         if "data" in gen_session.json():
             if "access_token" in gen_session.json()["data"]:
@@ -112,7 +115,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         if "data" in verify_totp_user.json():
             if "access_token" in verify_totp_user.json()["data"]:
@@ -147,7 +150,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return order_session
     
@@ -166,7 +169,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return modify_session
     
@@ -183,7 +186,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return cancel_session
     
@@ -201,7 +204,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return cancelAll_session
 
@@ -217,7 +220,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_ord_book
     
@@ -237,7 +240,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_ord_details
 
@@ -251,7 +254,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_position
     
@@ -268,7 +271,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return ord_margin
     
@@ -285,7 +288,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_holdings
     
@@ -306,7 +309,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         ##Adding to debug logs if flag set to true
         #if self.debug:
@@ -328,7 +331,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_ohlc_data
     
@@ -347,7 +350,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_ltp_data
     
@@ -361,7 +364,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_instrument
     
@@ -375,7 +378,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_fund_summary
     
@@ -393,7 +396,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return get_trade
 
@@ -409,7 +412,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return conv_position
     
@@ -425,7 +428,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return _loserGainer
     
@@ -441,7 +444,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return createBasket
         
@@ -453,7 +456,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return basket
     
@@ -469,7 +472,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return _rename_basket
 
@@ -485,7 +488,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return _delete_basket
 
@@ -501,7 +504,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return _calculate_basket
 
@@ -514,7 +517,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
         return trade_book_details
 
     def get_intraday_chart(self,_segment_id,_symbol,_interval):
@@ -527,7 +530,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace) 
+            self.logger.error("".join(stack_trace)) 
         return intday_chart
 
     def get_option_chain_master(self,_exchangeID):
@@ -540,7 +543,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
         return opt_chain_mast
 
     def get_option_chain_data(self,_exchange_id,_expiry,_token):
@@ -553,7 +556,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
         return opt_chain_data
 
     def logout(self):
@@ -565,7 +568,7 @@ class MConnect:
         except Exception as e:
             type_, value_, traceback_ = sys.exc_info()
             stack_trace = traceback.format_exception(type_, value_, traceback_)
-            self.logger.error(stack_trace)
+            self.logger.error("".join(stack_trace))
             raise e
         return logout
 
