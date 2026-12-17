@@ -129,13 +129,13 @@ defaults:
   # Multi-Lot Trailing Profit & SL Ratchet
   multi_lot_trailing:
     leg_1:
-      book_profit_pct: 15.0             # Leg-1 Book at +15%
+      book_profit_pct: 20.0             # Leg-1 Book at +20%
       runner_sl_multiplier: 1.10        # Runner legs SL moved to entry * 1.10
     leg_2:
-      book_profit_pct: 35.0             # Leg-2 Book at +35%
+      book_profit_pct: 40.0             # Leg-2 Book at +40%
       runner_sl_multiplier: 1.20        # Runner legs SL moved to entry * 1.20
     leg_3:
-      book_profit_pct: 50.0             # Leg-3 Book at +50%
+      book_profit_pct: 60.0             # Leg-3 Book at +60%
 
   # Chartink Scan Link List (Pick Fresh Top 3)
   scanner:
@@ -174,7 +174,7 @@ strategy_1_auto_call:
   finalized: true
   look_top_n: 3                         # Focus strictly on Top 3 leaders (MAX-5 profit upgrade)
   fresh_entry_start_time: "09:45"
-  ce_fresh_entry_cutoff_time: "11:00"   # Call fresh entries allowed 09:45-11:00 IST (OPT_D)
+  ce_fresh_entry_cutoff_time: "12:00"   # Call fresh entries allowed 09:45-11:00 IST (OPT_D)
   pe_fresh_entry_cutoff_time: "10:30"   # Put fresh entries allowed 09:45-10:30 IST
   fresh_entry_cutoff_time: "14:30"
   nifty_regime_filter_enabled: true     # CE if NIFTY 5m EMA(C,5) > EMA(C,25); PE if below by buffer
@@ -203,7 +203,7 @@ strategy_1_auto_call:
   lot_scale_min_nifty_adx: 20.0         # Downgrade to 2 lots when NIFTY 5m ADX(14) < 20 (choppy market)
   hedge_enabled: true
   hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Trigger when Call/Put LTP drops >= 12.5% from entry
-  hedge_trigger_drop_pct: 12.5
+  hedge_trigger_drop_pct: 10.0
   hedge_option_type: "PE"
   hedge_otm_depth: 1                    # OTM-1 Put hedge
   hedge_lots: 1
@@ -219,7 +219,7 @@ strategy_1_auto_call:
   rotation_signal_source: "UNDERLYING_FUTURE"
   rotation_mode: "EXIT_ON_FIRST_ROTATION"  # OPT_D: Exit cleanly on crossover without re-entry
   exit_trigger_mode: "DYNAMIC_PHASE"    # <60m or <=0%: CE->L14 / PE->H14; >=60m & >0%: FIRST_MET (H14/C20/L14)
-  exit_tighten_after_minutes: 60        # Switch to tight FIRST_MET exit after 60m when in profit
+  exit_tighten_after_minutes: 75        # Switch to tight FIRST_MET exit after 60m when in profit
   apply_max_hold_rule: true             # Uses defaults.max_hold_minutes (90m < 2% profit)
 
 # ==============================================================================
@@ -267,5 +267,13 @@ strategy_3_hedge_position:
   rotation_leg: "FUTURE_ONLY"           # Rotate only the 2nd leg (Future)
   rotation_mode: "LONG_SHORT_REVERSAL"  # Flip Future Long <-> Short on 5m EMA crossover
   apply_max_hold_rule: false
+
+# ==============================================================================
+# OPENCHARTS TERMINAL UI & BRIDGE
+# ==============================================================================
+opencharts:
+  enabled: true                         # Serve integrated OpenCharts bridge + UI when main.py runs
+  host: "127.0.0.1"
+  port: 8787
 
 

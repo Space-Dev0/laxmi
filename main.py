@@ -12,6 +12,7 @@ from tradingapi_a.mconnect import MConnect
 from tradingapi_a.mticker import MTicker
 from chartink_client import get_chartink_client
 from instrument_utils import ensure_fresh_instrument_master
+from laxmi_opencharts_bridge import LaxmiOpenChartsBridge
 from laxmi_strategy_engine import LaxmiStrategyManager
 
 # Logging Setup
@@ -160,6 +161,11 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
     elif "--paper" in argv:
         config.setdefault("defaults", {})["paper_trading"] = True
 
+    if "--ui" in argv:
+        config.setdefault("opencharts", {})["enabled"] = True
+    elif "--no-ui" in argv:
+        config.setdefault("opencharts", {})["enabled"] = False
+
     if "--all" in argv:
         selected.update(["1", "2", "3"])
     for flag, sid in (("--s1", "1"), ("--s2", "2"), ("--s3", "3")):
@@ -176,6 +182,8 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
                     selected.update(["1", "2", "3"])
         elif arg in ("--cmd", "-c") and i + 1 < len(argv):
             startup_cmds.append(argv[i + 1])
+        elif arg == "--ui-port" and i + 1 < len(argv) and argv[i + 1].isdigit():
+            config.setdefault("opencharts", {})["port"] = int(argv[i + 1])
 
     if selected:
         key_map = {
@@ -368,11 +376,23 @@ def main():
     mgr.set_ticker(M_TICKER)
     mgr.start()
 
+    oc_cfg = config.get("opencharts", {})
+    oc_bridge = None
+    if oc_cfg.get("enabled", True):
+        oc_host = str(oc_cfg.get("host", "127.0.0.1"))
+        oc_port = int(oc_cfg.get("port", 8787))
+        oc_bridge = LaxmiOpenChartsBridge(mgr, host=oc_host, port=oc_port)
+        oc_bridge.start(blocking=False)
+
     print_help()
     states = mgr.get_strategy_states()
     active_list = [k for k, v in states.items() if v]
     print(f">> [ACTIVE MODE: {'PAPER SIMULATION' if mgr.paper_trading else 'LIVE BROKER ORDERS'}]")
-    print(f">> [ENABLED STRATEGIES: {', '.join(active_list) if active_list else 'NONE'}]\n")
+    print(f">> [ENABLED STRATEGIES: {', '.join(active_list) if active_list else 'NONE'}]")
+    if oc_bridge is not None:
+        print(f">> [OPENCHARTS UI & API: http://{oc_cfg.get('host', '127.0.0.1')}:{oc_cfg.get('port', 8787)}]\n")
+    else:
+        print()
 
     for scmd in startup_cmds:
         if not handle_console_command(scmd, mgr):
@@ -392,6 +412,8 @@ def main():
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
+        if oc_bridge is not None:
+            oc_bridge.stop()
         mgr.stop()
         if M_TICKER:
             try:

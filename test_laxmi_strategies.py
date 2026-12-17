@@ -1151,3 +1151,90 @@ def test_strategy_1_c2_rising_adx_and_conviction_lot_scaling(sample_csv, base_cf
     assert ok_min_atr and label_min_atr == "ABB[ATM]"
     assert mgr.positions["S1:ABB"]["lots"] == 2  # nfADX 18.6 < 20 downgrades to 2 lots
 
+
+def test_opencharts_bridge_endpoints_and_conformance(base_cfg, sample_csv, tmp_path, monkeypatch):
+    import json
+    import urllib.request
+    import pandas as pd
+    import laxmi_opencharts_bridge as oc_mod
+
+    prices = {"ABB-EQ": 7405.0, "ABB26DECFUT": 7430.0, "ABB26DEC7400CE": 150.0}
+    mgr = LaxmiStrategyManager(
+        FakeMConnect(prices),
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "oc.json"),
+    )
+    bridge = oc_mod.LaxmiOpenChartsBridge(mgr, host="127.0.0.1", port=0)
+
+    # Provide deterministic 5m candles without hitting external Yahoo network
+    base_dt = pd.Timestamp("2026-12-16 09:15:00+05:30")
+    sample_df = pd.DataFrame([
+        {
+            "dt": base_dt + pd.Timedelta(minutes=5 * i),
+            "open": 25800.0 + i,
+            "high": 25810.0 + i,
+            "low": 25795.0 + i,
+            "close": 25805.0 + i,
+            "volume": 1000.0 + i,
+        }
+        for i in range(40)
+    ])
+    monkeypatch.setattr(bridge.market_cache, "fetch_yahoo_df", lambda *a, **kw: sample_df)
+    monkeypatch.setattr(oc_mod, "fetch_5m_candles", lambda *a, **kw: None)
+
+    bridge.start(blocking=False)
+    try:
+        actual_port = bridge._server.server_address[1]
+        base = f"http://127.0.0.1:{actual_port}"
+
+        with urllib.request.urlopen(f"{base}/api/opencharts/symbols") as r:
+            syms = json.loads(r.read().decode("utf-8"))
+        assert any(s["name"] == "NIFTY" for s in syms)
+        assert any(s["name"] == "ABB" and s["tickSize"] > 0 for s in syms)
+
+        to_ms = int(sample_df.iloc[20]["dt"].timestamp() * 1000)
+        with urllib.request.urlopen(f"{base}/api/opencharts/candles?symbol=NIFTY&timeframe=5m&toMs={to_ms}&limit=50") as r:
+            candles = json.loads(r.read().decode("utf-8"))
+        assert len(candles) == 20  # strictly toMs-exclusive
+        assert candles == sorted(candles, key=lambda c: c["time"])
+        assert candles[-1]["time"] < 1e11  # seconds precision
+
+        with urllib.request.urlopen(f"{base}/api/opencharts/health") as r:
+            health = json.loads(r.read().decode("utf-8"))
+        assert health["mode"] == "LIVE"
+        assert health["s1_nifty_regime"]["opt_type"] in ("CE", "PE", "NEUTRAL")
+
+        # Place S2 CE order via /api/opencharts/orders
+        req = urllib.request.Request(
+            f"{base}/api/opencharts/orders",
+            data=json.dumps({
+                "accountId": oc_mod.LIVE_ACCOUNT_ID,
+                "symbol": "ABB",
+                "side": "BUY",
+                "type": "MARKET",
+                "quantity": 2,
+                "strategyMode": "S2_OPTION",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as r:
+            placed = json.loads(r.read().decode("utf-8"))
+        assert "order" in placed and "S2:ABB" in mgr.positions
+
+        # Position shows up and closes cleanly via DELETE
+        with urllib.request.urlopen(f"{base}/api/opencharts/positions") as r:
+            pos_list = json.loads(r.read().decode("utf-8"))
+        assert len(pos_list) >= 1
+        del_req = urllib.request.Request(
+            f"{base}/api/opencharts/positions/{urllib.parse.quote(pos_list[0]['id'])}",
+            method="DELETE",
+        )
+        with urllib.request.urlopen(del_req) as r:
+            del_res = json.loads(r.read().decode("utf-8"))
+        assert del_res["ok"] is True
+        assert "S2:ABB" not in mgr.positions
+    finally:
+        bridge.stop()
+

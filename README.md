@@ -21,20 +21,38 @@ A live multi-strategy algorithmic trading system for NSE/NFO markets powered by 
 - `tradingapi_a/` — Mirae Asset mStock Open API REST (`mconnect.py`) and WebSocket (`mticker.py`) wrappers.
 - `config.yaml` — Strategy parameters, defaults, screener URLs, and risk settings.
 - `test_laxmi_strategies.py` — Unit test suite (`pytest`) covering strategy execution, guards, scaling, tick rounding, and risk rules.
+- `laxmi_opencharts_bridge.py` & `opencharts/` — Integrated OpenCharts terminal UI (`VITE_ADAPTER=laxmi`), HTTP/SSE market-data & trading bridge, and Laxmi strategy control bar.
 
 ## Running Live / Multi-Strategy
 
 ```bash
-# Deploy ALL enabled strategies (S1 + S2 + S3) LIVE concurrently:
+# Deploy ALL enabled strategies (S1 + S2 + S3) LIVE + OpenCharts UI (http://127.0.0.1:8787):
 uv run main.py
 
 # Deploy specific strategies at once (e.g. Strategy 1 + 3):
 uv run main.py --strategies 1,3
 
-# Deploy with startup commands or Paper Simulation mode:
+# Deploy with startup commands or Paper Simulation mode (or disable UI with --no-ui):
 uv run main.py --cmd "long abb; buy call hal; scan"
 uv run main.py --paper
 ```
+
+## OpenCharts Terminal (Standalone or Live)
+
+OpenCharts is pre-configured (`opencharts/.env.local` -> `VITE_ADAPTER=laxmi`, built to `opencharts/dist/`):
+
+- **Integrated with Bot (`main.py`)**: Starts automatically at `http://127.0.0.1:8787` whenever `opencharts.enabled: true` in `config.yaml` (override port with `--ui-port` or disable with `--no-ui`).
+- **Standalone Paper Mode (No OTP needed)**:
+  ```powershell
+  .venv\Scripts\python.exe laxmi_opencharts_bridge.py
+  # Open http://127.0.0.1:8787 in Chrome/Edge
+  ```
+- **Frontend Hot-Reload Dev Server** (optional, proxies `/api` to `127.0.0.1:8787`; note PowerShell requires `cmd /c npm.cmd` if `.ps1` scripts are restricted):
+  ```powershell
+  cd opencharts
+  cmd /c npm.cmd run dev
+  # Open http://localhost:5173
+  ```
 
 ## Console Commands
 

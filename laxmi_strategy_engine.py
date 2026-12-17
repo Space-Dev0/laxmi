@@ -84,6 +84,10 @@ class LaxmiStrategyManager:
         self.s1_entered_today: set[str] = set()
         self.s1_reentry_watch: dict[str, dict] = {}  # Scrips waiting for crossover Call/Put re-entry
         self.s1_nifty_regime: dict = {}
+        self.s1_last_scan_candidates: list[str] = []
+        self.s1_last_scan_time: str | None = None
+        self.closed_trades_log: list[dict] = []
+        self.recent_orders_log: list[dict] = []
         self.last_candle_ts: dict[str, str] = {}   # Prevents duplicate actions on same 5m bar
         self.daily_realized_pnl: float = 0.0
         self.daily_losses_count: int = 0
@@ -316,6 +320,23 @@ class LaxmiStrategyManager:
                     ok, oid, fill_px, msg = _submit(tick_sz, pmode, buf_pct)
             last_msg = msg
             if ok:
+                with self.lock:
+                    now_iso = datetime.now(tz=IST).isoformat()
+                    self.recent_orders_log.insert(0, {
+                        "id": str(oid or f"ord-{int(time.time() * 1000)}"),
+                        "symbolName": tsym,
+                        "side": side,
+                        "type": self.order_type,
+                        "quantity": int(qty),
+                        "price": float(fill_px),
+                        "status": "FILLED",
+                        "filledQuantity": int(qty),
+                        "avgFillPrice": float(fill_px),
+                        "comment": tag,
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso,
+                    })
+                    self.recent_orders_log = self.recent_orders_log[:100]
                 self._subscribe_tokens([token])
                 return True, fill_px, msg
             if "IOC unfilled" not in msg:
@@ -340,6 +361,21 @@ class LaxmiStrategyManager:
             pnl = (exit_px - leg["entry_price"]) * int(close_qty)
         else:
             pnl = (leg["entry_price"] - exit_px) * int(close_qty)
+        with self.lock:
+            now_iso = datetime.now(tz=IST).isoformat()
+            self.closed_trades_log.insert(0, {
+                "id": f"closed-{int(time.time() * 1000)}-{len(self.closed_trades_log)}",
+                "symbolName": leg["tradingsymbol"],
+                "side": "LONG" if leg["side"] == "BUY" else "SHORT",
+                "quantity": int(close_qty),
+                "entryPrice": float(leg["entry_price"]),
+                "exitPrice": float(exit_px),
+                "realizedPnl": round(pnl, 2),
+                "openedAt": now_iso,
+                "closedAt": now_iso,
+                "isPartialClose": True,
+            })
+            self.closed_trades_log = self.closed_trades_log[:100]
         log.info(f"Partial close {leg['tradingsymbol']} x{close_qty} ({reason}): P&L = Rs.{pnl:+,.2f}")
         return True, exit_px, round(pnl, 2), msg
 
@@ -358,6 +394,21 @@ class LaxmiStrategyManager:
             pnl = (exit_px - leg["entry_price"]) * int(leg["qty"])
         else:
             pnl = (leg["entry_price"] - exit_px) * int(leg["qty"])
+        with self.lock:
+            now_iso = datetime.now(tz=IST).isoformat()
+            self.closed_trades_log.insert(0, {
+                "id": f"closed-{int(time.time() * 1000)}-{len(self.closed_trades_log)}",
+                "symbolName": leg["tradingsymbol"],
+                "side": "LONG" if leg["side"] == "BUY" else "SHORT",
+                "quantity": int(leg["qty"]),
+                "entryPrice": float(leg["entry_price"]),
+                "exitPrice": float(exit_px),
+                "realizedPnl": round(pnl, 2),
+                "openedAt": now_iso,
+                "closedAt": now_iso,
+                "isPartialClose": False,
+            })
+            self.closed_trades_log = self.closed_trades_log[:100]
         log.info(f"Closed {leg['tradingsymbol']} ({reason}): P&L = Rs.{pnl:+,.2f}")
         return True, exit_px, round(pnl, 2), msg
 
@@ -691,6 +742,9 @@ class LaxmiStrategyManager:
                 sym = str(item.get("nsecode", "")).strip().upper()
                 if sym and sym not in candidates:
                     candidates.append(sym)
+        with self.lock:
+            self.s1_last_scan_candidates = list(candidates[:max(look_top_n, 10)])
+            self.s1_last_scan_time = now.strftime("%H:%M:%S")
 
         entered = []
         for sym in candidates[:look_top_n]:
@@ -1479,8 +1533,12 @@ class LaxmiStrategyManager:
                 "open_count": len(pos_rows),
                 "s1_reentry_watch": sorted(self.s1_reentry_watch.keys()),
                 "s1_nifty_regime": dict(self.s1_nifty_regime),
+                "s1_last_scan_candidates": list(self.s1_last_scan_candidates),
+                "s1_last_scan_time": self.s1_last_scan_time,
                 "daily_realized_pnl": round(self.daily_realized_pnl, 2),
                 "unrealized_pnl": round(unreal_total, 2),
                 "net_day_pnl": round(self.daily_realized_pnl + unreal_total, 2),
                 "positions": pos_rows,
+                "closed_trades": list(self.closed_trades_log),
+                "recent_orders": list(self.recent_orders_log),
             }

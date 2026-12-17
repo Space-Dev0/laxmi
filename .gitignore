@@ -20,3 +20,9 @@ mticker.log
 #Debug
 *.csv
 temp.*
+
+# OpenCharts build & secrets
+opencharts/node_modules/
+opencharts/dist/
+opencharts/dist-lib/
+opencharts/.env.local
