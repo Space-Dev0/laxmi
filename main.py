@@ -167,8 +167,8 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
         config.setdefault("opencharts", {})["enabled"] = False
 
     if "--all" in argv:
-        selected.update(["1", "2", "3"])
-    for flag, sid in (("--s1", "1"), ("--s2", "2"), ("--s3", "3")):
+        selected.update(["1", "2", "3", "4"])
+    for flag, sid in (("--s1", "1"), ("--s2", "2"), ("--s3", "3"), ("--s4", "4")):
         if flag in argv:
             selected.add(sid)
 
@@ -176,10 +176,10 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
         if arg in ("--strategies", "-s") and i + 1 < len(argv):
             for tok in argv[i + 1].replace("+", ",").split(","):
                 tok_clean = tok.strip().upper().lstrip("S")
-                if tok_clean in ("1", "2", "3"):
+                if tok_clean in ("1", "2", "3", "4"):
                     selected.add(tok_clean)
                 elif tok.strip().lower() == "all":
-                    selected.update(["1", "2", "3"])
+                    selected.update(["1", "2", "3", "4"])
         elif arg in ("--cmd", "-c") and i + 1 < len(argv):
             startup_cmds.append(argv[i + 1])
         elif arg == "--ui-port" and i + 1 < len(argv) and argv[i + 1].isdigit():
@@ -190,6 +190,7 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
             "1": "strategy_1_auto_call",
             "2": "strategy_2_manual_option",
             "3": "strategy_3_hedge_position",
+            "4": "strategy_4_afternoon_ratio",
         }
         for sid, cfg_key in key_map.items():
             config.setdefault(cfg_key, {})["enabled"] = sid in selected
@@ -199,13 +200,13 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
 
 def print_help():
     print("\n" + "=" * 78)
-    print("   LAXMI BOT CONSOLE (Multi-Strategy Concurrent Execution: S1 + S2 + S3)")
+    print("   LAXMI BOT CONSOLE (Multi-Strategy Concurrent Execution: S1 + S2 + S3 + S4)")
     print("=" * 78)
     print("  status                  - View active strategies, open positions & daily P&L")
-    print("  strategies / modes      - View enabled/disabled status of S1, S2, S3")
-    print("  enable <1|2|3|1,3|all>  - Enable one or multiple strategies simultaneously")
-    print("  disable <1|2|3|1,3|all> - Disable strategy new entries (keeps monitor active)")
-    print("  scan                    - Run Strategy 1 Chartink scan immediately")
+    print("  strategies / modes      - View enabled/disabled status of S1, S2, S3, S4")
+    print("  enable <1|2|3|4|all>    - Enable one or multiple strategies simultaneously")
+    print("  disable <1|2|3|4|all>   - Disable strategy new entries (keeps monitor active)")
+    print("  scan / scan4            - Run Strategy 1 or Strategy 4 afternoon scan now")
     print("  long <SCRIP> [lots]     - Strategy 3: Buy ITM-1 Put + Buy Future")
     print("  short <SCRIP> [lots]    - Strategy 3: Buy ITM-1 Call + Sell Future")
     print("  buy call <SCRIP> [lots] - Strategy 2: Buy ATM Call + 5m rotation")
@@ -264,12 +265,15 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
         print(">> [STRATEGIES] " + " | ".join(f"{k}={'ENABLED' if v else 'DISABLED'}" for k, v in states.items()))
     elif cmd in ("enable", "disable"):
         if len(parts) < 2:
-            print(f">> Usage: {cmd} <1|2|3|1,2,3|all>")
+            print(f">> Usage: {cmd} <1|2|3|4|1,2,3,4|all>")
         else:
             ok, msg = mgr.set_strategy_enabled("".join(parts[1:]), enabled=(cmd == "enable"))
             print(f">> [{'OK' if ok else 'ERROR'}] {msg}")
     elif cmd == "scan":
         ok, msg = mgr.run_strategy_1_scan(force=True)
+        print(f">> [{'OK' if ok else 'INFO'}] {msg}")
+    elif cmd == "scan4":
+        ok, msg = mgr.run_strategy_4_scan(force=True)
         print(f">> [{'OK' if ok else 'INFO'}] {msg}")
     elif cmd == "pause":
         mgr.paused = True

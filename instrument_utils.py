@@ -157,7 +157,7 @@ class InstrumentCatalog:
                         self.by_token[token] = rec
                     continue
 
-                if exch != "NFO" or itype not in ("XX", "CE", "PE"):
+                if exch not in ("NFO", "BFO") or itype not in ("XX", "CE", "PE"):
                     continue
 
                 exp_str = (row.get("expiry") or "").strip()
@@ -172,7 +172,7 @@ class InstrumentCatalog:
                     "instrument_token": token,
                     "tradingsymbol": tsym,
                     "name": name,
-                    "exchange": "NFO",
+                    "exchange": exch,
                     "expiry": exp_str,
                     "expiry_date": exp_dt,
                     "strike": _parse_float(row.get("strike"), 0.0),

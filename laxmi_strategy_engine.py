@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from chartink_client import get_chartink_client
 from instrument_utils import InstrumentCatalog
 from market_utils import (
+    evaluate_30m_base_breakout,
     evaluate_ema_crossover,
     evaluate_ema_regime,
     extract_execution_price,
@@ -49,6 +50,7 @@ class LaxmiStrategyManager:
         self.s1_cfg = self.config.get("strategy_1_auto_call", {})
         self.s2_cfg = self.config.get("strategy_2_manual_option", {})
         self.s3_cfg = self.config.get("strategy_3_hedge_position", {})
+        self.s4_cfg = self.config.get("strategy_4_afternoon_ratio", {})
         self.ticker = ticker
 
         self.catalog = InstrumentCatalog(instrument_csv)
@@ -86,6 +88,11 @@ class LaxmiStrategyManager:
         self.s1_nifty_regime: dict = {}
         self.s1_last_scan_candidates: list[str] = []
         self.s1_last_scan_time: str | None = None
+        self.s4_entered_today: set[str] = set()
+        self.s4_entries_count: dict[str, int] = {}
+        self.s4_used_buckets: dict[str, list[str]] = {}
+        self.s4_reentry_watch: dict[str, dict] = {}
+        self.s4_nifty_regime: dict = {}
         self.closed_trades_log: list[dict] = []
         self.recent_orders_log: list[dict] = []
         self.last_candle_ts: dict[str, str] = {}   # Prevents duplicate actions on same 5m bar
@@ -150,6 +157,10 @@ class LaxmiStrategyManager:
                 "peak_capital_deployed": round(self.peak_capital_deployed, 2),
                 "s1_entered_today": sorted(self.s1_entered_today),
                 "s1_reentry_watch": self.s1_reentry_watch,
+                "s4_entered_today": sorted(self.s4_entered_today),
+                "s4_entries_count": self.s4_entries_count,
+                "s4_used_buckets": self.s4_used_buckets,
+                "s4_reentry_watch": self.s4_reentry_watch,
                 "positions": self.positions,
             }
             with open(self.state_file, "w", encoding="utf-8") as f:
@@ -176,11 +187,41 @@ class LaxmiStrategyManager:
                 self.peak_capital_deployed = float(data.get("peak_capital_deployed", 0.0))
                 self.s1_entered_today = set(data.get("s1_entered_today", []))
                 self.s1_reentry_watch = data.get("s1_reentry_watch", {})
+                self.s4_entered_today = set(data.get("s4_entered_today", []))
+                self.s4_entries_count = {str(k): int(v) for k, v in (data.get("s4_entries_count") or {}).items()}
+                self.s4_used_buckets = {str(k): list(v) for k, v in (data.get("s4_used_buckets") or {}).items()}
+                self.s4_reentry_watch = data.get("s4_reentry_watch", {})
                 self.positions = data.get("positions", {})
                 if self.positions:
                     log.info(f"Restored {len(self.positions)} {expected_mode} position(s) from {self.state_file}.")
         except Exception as e:
             log.warning(f"Failed loading state: {e}")
+
+    def _current_deployed_capital(self, strategy: str | None = None) -> float:
+        """Return currently deployed option/hedge capital across open positions (optionally filtered by strategy)."""
+        total = 0.0
+        with self.lock:
+            for pos in self.positions.values():
+                if strategy and pos.get("strategy") != strategy:
+                    continue
+                for key in ("main_leg", "hedge_leg"):
+                    leg = pos.get(key)
+                    if leg:
+                        total += float(leg.get("entry_price") or 0.0) * int(leg.get("qty") or 0)
+        return round(total, 2)
+
+    def _available_budget_for_strategy(self, cfg_dict: dict, strategy: str) -> float | None:
+        """Return remaining capital available under strategy sub-budget and defaults.total_capital_limit (None if uncapped)."""
+        limits = []
+        tot_limit = float(self.defaults.get("total_capital_limit") or 0.0)
+        if tot_limit > 0:
+            limits.append(tot_limit - self._current_deployed_capital())
+        strat_budget = float(cfg_dict.get("max_total_capital_budget") or 0.0)
+        if strat_budget > 0:
+            limits.append(strat_budget - self._current_deployed_capital(strategy=strategy))
+        if not limits:
+            return None
+        return round(min(limits), 2)
 
     def _can_open_new_trade(self) -> tuple[bool, str]:
         """Universal pre-entry risk gate (20% shutdown & daily max losses cap)."""
@@ -205,6 +246,7 @@ class LaxmiStrategyManager:
                     if not self.daily_loss_cap_reached:
                         self.daily_loss_cap_reached = True
                         self.s1_reentry_watch.clear()
+                        self.s4_reentry_watch.clear()
                         log.critical(
                             f"[UNIVERSAL DAILY LOSS CAP] {self.daily_losses_count}/{self.max_losses_per_day} "
                             f"losses reached ({context}). Halting new entries & rotations for today."
@@ -254,7 +296,8 @@ class LaxmiStrategyManager:
                 return float(tick["last_price"])
         fut = self.catalog.get_current_month_future(sym)
         if fut:
-            tick, _ = self._get_live_quote("NFO", fut["tradingsymbol"], fut["instrument_token"])
+            exch = fut.get("exchange", "NFO")
+            tick, _ = self._get_live_quote(exch, fut["tradingsymbol"], fut["instrument_token"])
             if tick and float(tick.get("last_price") or 0) > 0:
                 return float(tick["last_price"])
         return None
@@ -434,6 +477,47 @@ class LaxmiStrategyManager:
     # Strategy 1: Auto Call / Put From Dual Scan Links (NIFTY 5m EMA)
     # ------------------------------------------------------------------
 
+    def _get_index_ema_regime(
+        self,
+        index_sym: str,
+        fast_p: int,
+        slow_p: int,
+        bear_buf: float = 0.0,
+        store_attr: str | None = None,
+    ) -> tuple[str | None, str]:
+        """Compute 5m EMA(Close, fast) vs EMA(Close, slow) direction ('CE'/'PE'/None) for an index."""
+        sym_up = str(index_sym or "NIFTY").strip().upper()
+        fut = self.catalog.get_current_month_future(sym_up)
+        if not fut:
+            return None, f"No active {sym_up} future contract for 5m EMA regime check."
+
+        df = fetch_5m_candles(self.mconnect, "NFO", int(fut["instrument_token"]))
+        direction, ema_f, ema_s, bar_ts = evaluate_ema_regime(
+            df, fast_period=fast_p, slow_period=slow_p, bearish_buffer_pct=bear_buf
+        )
+        nf_metrics = extract_latest_adx_atr(df)
+        nf_adx = round(nf_metrics["adx14"], 2) if nf_metrics else 0.0
+        nf_atr_pct = round(nf_metrics["atr14_pct"], 4) if nf_metrics else 0.0
+        opt_type = "CE" if direction == "BULLISH" else ("PE" if direction == "BEARISH" else None)
+        if store_attr:
+            with self.lock:
+                setattr(self, store_attr, {
+                    "symbol": sym_up,
+                    "opt_type": opt_type,
+                    "ema_fast": round(ema_f, 2),
+                    "ema_slow": round(ema_s, 2),
+                    "bearish_buffer_pct": bear_buf,
+                    "adx14": nf_adx,
+                    "atr14_pct": nf_atr_pct,
+                    "bar_ts": bar_ts,
+                })
+        adx_tag = f" | ADX={nf_adx:.1f}, ATR={nf_atr_pct:.2f}%" if nf_metrics else ""
+        if opt_type == "CE":
+            return "CE", f"{sym_up} 5m EMA({fast_p})={ema_f:.2f} > EMA({slow_p})={ema_s:.2f}{adx_tag} -> CALL"
+        if opt_type == "PE":
+            return "PE", f"{sym_up} 5m EMA({fast_p})={ema_f:.2f} < EMA({slow_p})*{1 - bear_buf/100:.4f} ({ema_s:.2f}){adx_tag} -> PUT"
+        return None, f"{sym_up} 5m EMA({fast_p})={ema_f:.2f} vs EMA({slow_p})={ema_s:.2f} inside neutral/buffer zone ({bear_buf:.2f}%){adx_tag}."
+
     def _get_s1_nifty_regime(self) -> tuple[str | None, str]:
         """
         Check NIFTY 5m EMA(Close, fast) vs EMA(Close, slow):
@@ -444,39 +528,13 @@ class LaxmiStrategyManager:
             fallback_opt = str(self.s1_cfg.get("initial_option_type", "CE")).strip().upper()
             return ("PE" if fallback_opt in ("PE", "PUT") else "CE"), "NIFTY regime filter disabled"
 
-        nifty_sym = str(self.s1_cfg.get("nifty_regime_symbol", "NIFTY")).strip().upper()
-        fast_p = int(self.s1_cfg.get("nifty_fast_ema_period", 5))
-        slow_p = int(self.s1_cfg.get("nifty_slow_ema_period", 20))
-        bear_buf = float(self.s1_cfg.get("nifty_bearish_buffer_pct", 0.0) or 0.0)
-        fut = self.catalog.get_current_month_future(nifty_sym)
-        if not fut:
-            return None, f"No active {nifty_sym} future contract for 5m EMA regime check."
-
-        df = fetch_5m_candles(self.mconnect, "NFO", int(fut["instrument_token"]))
-        direction, ema_f, ema_s, bar_ts = evaluate_ema_regime(
-            df, fast_period=fast_p, slow_period=slow_p, bearish_buffer_pct=bear_buf
+        return self._get_index_ema_regime(
+            index_sym=str(self.s1_cfg.get("nifty_regime_symbol", "NIFTY")),
+            fast_p=int(self.s1_cfg.get("nifty_fast_ema_period", 5)),
+            slow_p=int(self.s1_cfg.get("nifty_slow_ema_period", 20)),
+            bear_buf=float(self.s1_cfg.get("nifty_bearish_buffer_pct", 0.0) or 0.0),
+            store_attr="s1_nifty_regime",
         )
-        nf_metrics = extract_latest_adx_atr(df)
-        nf_adx = round(nf_metrics["adx14"], 2) if nf_metrics else 0.0
-        nf_atr_pct = round(nf_metrics["atr14_pct"], 4) if nf_metrics else 0.0
-        opt_type = "CE" if direction == "BULLISH" else ("PE" if direction == "BEARISH" else None)
-        with self.lock:
-            self.s1_nifty_regime = {
-                "symbol": nifty_sym,
-                "opt_type": opt_type,
-                "ema_fast": round(ema_f, 2),
-                "ema_slow": round(ema_s, 2),
-                "bearish_buffer_pct": bear_buf,
-                "adx14": nf_adx,
-                "atr14_pct": nf_atr_pct,
-                "bar_ts": bar_ts,
-            }
-        adx_tag = f" | ADX={nf_adx:.1f}, ATR={nf_atr_pct:.2f}%" if nf_metrics else ""
-        if opt_type == "CE":
-            return "CE", f"{nifty_sym} 5m EMA({fast_p})={ema_f:.2f} > EMA({slow_p})={ema_s:.2f}{adx_tag} -> CALL"
-        if opt_type == "PE":
-            return "PE", f"{nifty_sym} 5m EMA({fast_p})={ema_f:.2f} < EMA({slow_p})*{1 - bear_buf/100:.4f} ({ema_s:.2f}){adx_tag} -> PUT"
-        return None, f"{nifty_sym} 5m EMA({fast_p})={ema_f:.2f} vs EMA({slow_p})={ema_s:.2f} inside neutral/buffer zone ({bear_buf:.2f}%){adx_tag}."
 
     def _get_s1_scan_links(self, opt_type: str) -> list[str]:
         """Return Chartink scanner URLs for the active Strategy 1 direction ('CE' or 'PE')."""
@@ -613,6 +671,12 @@ class LaxmiStrategyManager:
         else:
             per_lot_limit = float(self.s1_cfg.get("max_capital_per_trade", 25000.0))
         max_cap = per_lot_limit * lots
+        rem_budget = self._available_budget_for_strategy(self.s1_cfg, "S1")
+        autofit_budget = bool(self.s1_cfg.get("autofit_lots_to_budget", True))
+        if rem_budget is not None and rem_budget <= 0:
+            log.info(f"[S1 {opt_type}] Skipped {sym}: S1/total capital budget exhausted (free Rs.{rem_budget:,.0f}).")
+            return False, f"No free capital budget (Rs.{rem_budget:,.0f})"
+
         strike_order = self.s1_cfg.get("option_strike_order", ["ITM1", "ATM", "OTM1"])
         spot = self._get_spot_price(sym)
         if not spot:
@@ -621,6 +685,7 @@ class LaxmiStrategyManager:
         chosen_contract = None
         chosen_quote = None
         chosen_mode = None
+        chosen_lots = lots
         for smode in strike_order:
             c = self.catalog.pick_option_contract(sym, opt_type, spot, smode)
             if not c:
@@ -629,20 +694,31 @@ class LaxmiStrategyManager:
             if not q:
                 continue
             px = extract_execution_price(q, "BUY", self.order_price_type, float(c["tick_size"]))
-            cap = px * int(c["lot_size"]) * lots
-            if cap <= max_cap:
+            unit_cap = px * int(c["lot_size"])
+            lots_use = lots
+            if rem_budget is not None and (unit_cap * lots_use) > rem_budget:
+                lots_use = int(rem_budget // unit_cap) if (autofit_budget and unit_cap > 0) else 0
+            if lots_use < 1:
+                continue
+            cap = unit_cap * lots_use
+            if cap <= (per_lot_limit * lots_use):
                 chosen_contract = c
                 chosen_quote = q
                 chosen_mode = smode
+                chosen_lots = lots_use
                 break
 
         if not chosen_contract:
+            if rem_budget is not None and rem_budget < max_cap:
+                log.info(f"[S1 {opt_type}] Skipped {sym}: no strike fits within free budget Rs.{rem_budget:,.0f}")
+                return False, f"Exceeds free capital budget (Rs.{rem_budget:,.0f})"
             log.info(
                 f"[S1 {opt_type}] Skipped {sym}: no strike in {strike_order} fits "
                 f"<= Rs.{max_cap:,.0f} ({lots} lot(s) @ Rs.{per_lot_limit:,.0f}/lot)"
             )
             return False, f"No {opt_type} strike <= Rs.{max_cap:,.0f}"
 
+        lots = chosen_lots
         lot_sz = int(chosen_contract["lot_size"])
         qty = lot_sz * lots
         ok, entry_px, msg = self._execute_leg_order(chosen_contract, "BUY", qty, order_tag)
@@ -989,7 +1065,7 @@ class LaxmiStrategyManager:
                     failed_legs.append(f"{leg['tradingsymbol']} ({msg})")
 
             with self.lock:
-                prior_realized = float(pos.get("realized_pnl", 0.0)) if pos.get("strategy") == "S1" else 0.0
+                prior_realized = float(pos.get("realized_pnl", 0.0)) if pos.get("strategy") in ("S1", "S4") else 0.0
                 if not failed_legs:
                     self.positions.pop(pos_id, None)
                     self._record_closed_trade_pnl(
@@ -1058,10 +1134,11 @@ class LaxmiStrategyManager:
                 self.exit_position("ALL", reason=f"EOD_{self.eod_time}")
             return
 
-        # Periodic Strategy 1 Scanner Refresh
+        # Periodic Strategy 1 & Strategy 4 Scanners
         if (time.time() - self.last_scan_ts) >= self.scan_refresh_sec:
             self.last_scan_ts = time.time()
             self.run_strategy_1_scan(force=False)
+            self.run_strategy_4_scan(force=False)
 
         with self.lock:
             pos_ids = list(self.positions.keys())
@@ -1077,8 +1154,8 @@ class LaxmiStrategyManager:
             net_pos_pnl = float(pos.get("realized_pnl", 0.0)) + unreal
             net_pct = (net_pos_pnl / cap) * 100.0 if cap > 0 else 0.0
 
-            # Per-position 20% capital loss safety exit
-            if net_pct <= -self.max_capital_loss_pct:
+            # Per-position 20% capital loss safety exit (S4 uses explicit stop_loss_rs)
+            if strat != "S4" and net_pct <= -self.max_capital_loss_pct:
                 self.exit_position(pos_id, reason="MAX_LOSS_20PCT")
                 continue
 
@@ -1088,6 +1165,8 @@ class LaxmiStrategyManager:
                 self._monitor_strategy_2(pos)
             elif strat == "S3" and not self.paused:
                 self._monitor_strategy_3(pos)
+            elif strat == "S4" and not self.paused:
+                self._monitor_strategy_4(pos, hm, unreal)
 
         if self.s1_cfg.get("enabled", True) and not self.paused and not self.shutdown_triggered:
             self._check_strategy_1_reentries(hm)
@@ -1185,6 +1264,83 @@ class LaxmiStrategyManager:
                 return stages
         return [(20.0, 1.05), (40.0, 1.10), (50.0, None)]
 
+    def _process_multi_lot_trailing(self, pos: dict, tag_prefix: str = "S1_ML", tp_pct: float = 60.0) -> bool:
+        """
+        Execute multi-lot trailing profit booking & runner SL ratcheting on pos['main_leg'].
+        Returns True if the position was closed completely (runner SL hit or final lot exited).
+        """
+        pos_id = pos["id"]
+        main_leg = pos.get("main_leg")
+        if not main_leg:
+            return False
+
+        lot_size = int(main_leg.get("lot_size") or pos.get("lot_size") or 0)
+        if lot_size <= 0 and hasattr(self.catalog, "get_lot_size"):
+            lot_size = int(self.catalog.get_lot_size(pos["symbol"]))
+        if lot_size <= 0:
+            return False
+
+        entry_px = float(main_leg["entry_price"])
+        cur_ltp = float(main_leg.get("last_ltp") or entry_px)
+        leg_pct = ((cur_ltp - entry_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
+
+        runner_sl = pos.get("runner_sl_price")
+        if runner_sl is not None and cur_ltp <= float(runner_sl):
+            self.exit_position(pos_id, reason=f"MULTI_LOT_TRAIL_SL_{float(runner_sl):.2f}")
+            return True
+
+        ladder = self._multi_lot_ladder()
+        stage = int(pos.get("multi_lot_stage", 0))
+        strat_lbl = pos.get("strategy", "ML")
+        while main_leg:
+            open_lots = int(main_leg["qty"]) // lot_size
+            if open_lots <= 0:
+                break
+            if stage < len(ladder):
+                book_pct, sl_mult = ladder[stage]
+            else:
+                book_pct, sl_mult = tp_pct, None
+            if leg_pct < book_pct:
+                break
+            if open_lots <= 1 or sl_mult is None:
+                self.exit_position(pos_id, reason=f"MULTI_LOT_FINAL_TARGET_{int(book_pct)}PCT")
+                return True
+
+            ok_p, fill_px, part_pnl, _ = self._partial_close_leg(
+                main_leg, lot_size, f"MULTI_LOT_LEG_{stage + 1}_{int(book_pct)}PCT", f"{tag_prefix}_L{stage + 1}"
+            )
+            if not ok_p:
+                break
+
+            hedge = pos.get("hedge_leg")
+            ok_hp, h_close_qty, h_part_pnl = False, 0, 0.0
+            if hedge and int(hedge["qty"]) > (int(main_leg["qty"]) - lot_size):
+                h_close_qty = min(lot_size, int(hedge["qty"]))
+                ok_hp, _, h_part_pnl, _ = self._partial_close_leg(
+                    hedge, h_close_qty, f"MULTI_LOT_HEDGE_{stage + 1}", f"{tag_prefix}_H{stage + 1}"
+                )
+
+            new_sl = round(entry_px * float(sl_mult), 2) if sl_mult else pos.get("runner_sl_price")
+            with self.lock:
+                main_leg["qty"] = int(main_leg["qty"]) - lot_size
+                if hedge and ok_hp and h_close_qty > 0:
+                    hedge["qty"] = int(hedge["qty"]) - h_close_qty
+                    if hedge["qty"] <= 0:
+                        pos["hedge_leg"] = None
+                pos["realized_pnl"] = float(pos.get("realized_pnl", 0.0)) + part_pnl + h_part_pnl
+                self.daily_realized_pnl += part_pnl + h_part_pnl
+                stage += 1
+                pos["multi_lot_stage"] = stage
+                if new_sl is not None:
+                    prev_sl = pos.get("runner_sl_price")
+                    pos["runner_sl_price"] = max(float(prev_sl), float(new_sl)) if prev_sl is not None else float(new_sl)
+                self._save_state()
+            log.info(
+                f"[{strat_lbl} MULTI-LOT L{stage}] {pos['symbol']} booked 1 lot (+{book_pct:.0f}% rule @ {fill_px:.2f}, "
+                f"P&L Rs.{part_pnl:+,.2f}); remaining={int(main_leg['qty']) // lot_size} lot(s), Runner SL={pos.get('runner_sl_price')}"
+            )
+        return False
+
     def _monitor_strategy_1(self, pos: dict, net_pct: float) -> None:
         pos_id = pos["id"]
         tp_pct = float(self.s1_cfg.get("profit_target_pct", 50.0))
@@ -1196,64 +1352,8 @@ class LaxmiStrategyManager:
         is_multi_lot = entry_lots > 1 or int(pos.get("multi_lot_stage", 0)) > 0
 
         if is_multi_lot and main_leg and lot_size > 0:
-            entry_px = float(main_leg["entry_price"])
-            cur_ltp = float(main_leg.get("last_ltp") or entry_px)
-            leg_pct = ((cur_ltp - entry_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
-
-            runner_sl = pos.get("runner_sl_price")
-            if runner_sl is not None and cur_ltp <= float(runner_sl):
-                self.exit_position(pos_id, reason=f"MULTI_LOT_TRAIL_SL_{float(runner_sl):.2f}")
+            if self._process_multi_lot_trailing(pos, tag_prefix="S1_ML", tp_pct=tp_pct):
                 return
-
-            ladder = self._multi_lot_ladder()
-            stage = int(pos.get("multi_lot_stage", 0))
-            while main_leg:
-                open_lots = int(main_leg["qty"]) // lot_size
-                if open_lots <= 0:
-                    break
-                if stage < len(ladder):
-                    book_pct, sl_mult = ladder[stage]
-                else:
-                    book_pct, sl_mult = tp_pct, None
-                if leg_pct < book_pct:
-                    break
-                if open_lots <= 1:
-                    self.exit_position(pos_id, reason=f"MULTI_LOT_FINAL_TARGET_{int(book_pct)}PCT")
-                    return
-
-                ok_p, fill_px, part_pnl, _ = self._partial_close_leg(
-                    main_leg, lot_size, f"MULTI_LOT_LEG_{stage + 1}_{int(book_pct)}PCT", f"S1_ML_L{stage + 1}"
-                )
-                if not ok_p:
-                    break
-
-                hedge = pos.get("hedge_leg")
-                ok_hp, h_close_qty, h_part_pnl = False, 0, 0.0
-                if hedge and int(hedge["qty"]) > (int(main_leg["qty"]) - lot_size):
-                    h_close_qty = min(lot_size, int(hedge["qty"]))
-                    ok_hp, _, h_part_pnl, _ = self._partial_close_leg(
-                        hedge, h_close_qty, f"MULTI_LOT_HEDGE_{stage + 1}", f"S1_ML_H{stage + 1}"
-                    )
-
-                new_sl = round(entry_px * float(sl_mult), 2) if sl_mult else pos.get("runner_sl_price")
-                with self.lock:
-                    main_leg["qty"] = int(main_leg["qty"]) - lot_size
-                    if hedge and ok_hp and h_close_qty > 0:
-                        hedge["qty"] = int(hedge["qty"]) - h_close_qty
-                        if hedge["qty"] <= 0:
-                            pos["hedge_leg"] = None
-                    pos["realized_pnl"] = float(pos.get("realized_pnl", 0.0)) + part_pnl + h_part_pnl
-                    self.daily_realized_pnl += part_pnl + h_part_pnl
-                    stage += 1
-                    pos["multi_lot_stage"] = stage
-                    if new_sl is not None:
-                        prev_sl = pos.get("runner_sl_price")
-                        pos["runner_sl_price"] = max(float(prev_sl), float(new_sl)) if prev_sl is not None else float(new_sl)
-                    self._save_state()
-                log.info(
-                    f"[S1 MULTI-LOT L{stage}] {pos['symbol']} booked 1 lot (+{book_pct:.0f}% rule @ {fill_px:.2f}, "
-                    f"P&L Rs.{part_pnl:+,.2f}); remaining={int(main_leg['qty']) // lot_size} lot(s), Runner SL={pos.get('runner_sl_price')}"
-                )
         else:
             if net_pct >= tp_pct:
                 self.exit_position(pos_id, reason=f"TARGET_{int(tp_pct)}PCT")
@@ -1451,6 +1551,305 @@ class LaxmiStrategyManager:
                 self._save_state()
 
     # ------------------------------------------------------------------
+    # Strategy 4: Multi-Index 30m Base Breakout 3-Lot Trailing (12:15 - 15:15)
+    # ------------------------------------------------------------------
+
+    def _fetch_s4_index_candles(self, sym: str):
+        """Fetch 5m candles for an index underlying using its active future contract."""
+        sym_up = str(sym).strip().upper()
+        fut = self.catalog.get_current_month_future(sym_up)
+        if not fut:
+            return None, None, None
+        exch = fut.get("exchange", "NFO")
+        tok = int(fut["instrument_token"])
+        df = fetch_5m_candles(self.mconnect, exch, tok)
+        return df, fut, exch
+
+    def _evaluate_s4_index_signal(self, sym: str) -> tuple[dict | None, str]:
+        """Evaluate index's own 30m consolidation base + 5m breakout above (H+C)/2 (CE) or below (L+O)/2 (PE)."""
+        df, fut, _ = self._fetch_s4_index_candles(sym)
+        if fut is None:
+            return None, f"{sym}: missing active future contract."
+        if df is None:
+            return None, f"{sym}: missing 5m candles."
+
+        max_bp = self.s4_cfg.get("max_base_range_pct", 0.35)
+        min_bars = int(self.s4_cfg.get("min_bars_in_30m", 4))
+        info = evaluate_30m_base_breakout(df, max_base_range_pct=max_bp, min_bars_in_30m=min_bars)
+        if not info:
+            return None, f"{sym}: insufficient 30m/5m history."
+
+        if sym == str(self.s4_cfg.get("regime_symbol", "NIFTY")).strip().upper() or not self.s4_nifty_regime:
+            with self.lock:
+                self.s4_nifty_regime = {
+                    "symbol": sym,
+                    "opt_type": info["signal"],
+                    "close_5m": round(info["close_5m"], 2),
+                    "bull_level": info["bull_level"],
+                    "bear_level": info["bear_level"],
+                    "base_range_pct": info["base_range_pct"],
+                    "is_base": info["is_base"],
+                    "bar_ts": info["bar_ts"],
+                }
+        return info, f"{sym}: {info['reason']}"
+
+    def _enter_strategy_4_option(
+        self,
+        sym: str,
+        opt_type: str,
+        signal_info: dict,
+        entry_num: int = 1,
+        tag: str = "S4_BASE_BREAKOUT",
+    ) -> tuple[bool, str]:
+        """Buy directional ATM CE/PE (3 lots default) with 30m Low/High 5m-close SL and multi-lot trailing."""
+        spot = self._get_spot_price(sym)
+        if not spot:
+            return False, f"[S4] Spot unavailable for {sym}"
+
+        strike_mode = str(self.s4_cfg.get("strike_mode", "ATM")).strip().upper()
+        lots = max(1, int(self.s4_cfg.get("lots", 6)))
+        sl_mode = str(self.s4_cfg.get("sl_mode", "ROLLING_30M")).strip().upper()
+        rem_budget = self._available_budget_for_strategy(self.s4_cfg, "S4")
+        autofit_budget = bool(self.s4_cfg.get("autofit_lots_to_budget", True))
+        if rem_budget is not None and rem_budget <= 0:
+            return False, f"[S4] {sym} skipped: no free capital budget (Rs.{rem_budget:,.0f})"
+
+        contract = self.catalog.pick_option_contract(sym, opt_type, spot, strike_mode)
+        if not contract:
+            return False, f"[S4] Missing {opt_type} {strike_mode} contract for {sym}"
+
+        lot_size = int(contract["lot_size"])
+        if rem_budget is not None:
+            q, _ = self._get_live_quote(contract.get("exchange", "NFO"), contract["tradingsymbol"], int(contract["instrument_token"]))
+            if q:
+                est_px = extract_execution_price(q, "BUY", self.order_price_type, float(contract["tick_size"]))
+                unit_cap = est_px * lot_size
+                if (unit_cap * lots) > rem_budget:
+                    lots = int(rem_budget // unit_cap) if (autofit_budget and unit_cap > 0) else 0
+                if lots < 1:
+                    return False, f"[S4] {sym} skipped: 1 lot (Rs.{unit_cap:,.0f}) exceeds free capital (Rs.{rem_budget:,.0f})"
+
+        qty = lot_size * lots
+        ok, buy_px, msg = self._execute_leg_order(contract, "BUY", qty, tag)
+        if not ok:
+            return False, f"[S4] Buy {strike_mode} {opt_type} failed for {sym}: {msg}"
+
+        fut = self.catalog.get_current_month_future(sym)
+        fut_exch = fut.get("exchange", "NFO") if fut else contract.get("exchange", "NFO")
+        cap_deployed = round(buy_px * qty, 2)
+        sl_lvl = float(signal_info["last_30m_low"]) if opt_type == "CE" else float(signal_info["last_30m_high"])
+        hm = datetime.now(tz=IST).strftime("%H:%M")
+
+        with self.lock:
+            self.positions[f"S4:{sym}"] = {
+                "id": f"S4:{sym}",
+                "strategy": "S4",
+                "symbol": sym,
+                "opt_type": opt_type,
+                "lots": lots,
+                "lot_size": lot_size,
+                "multi_lot_stage": 0,
+                "runner_sl_price": None,
+                "fut_token": int(fut["instrument_token"]) if fut else None,
+                "fut_symbol": fut["tradingsymbol"] if fut else sym,
+                "fut_exchange": fut_exch,
+                "capital_deployed": cap_deployed,
+                "realized_pnl": 0.0,
+                "entry_ts": time.time(),
+                "entry_time": hm,
+                "entry_num": int(entry_num),
+                "s4_entry_base_bucket": signal_info.get("base_bucket_ts"),
+                "s4_sl_nifty_level": round(sl_lvl, 2),
+                "s4_sl_mode": sl_mode,
+                "s4_last_exit_check_bar": signal_info.get("bar_ts"),
+                "main_leg": {
+                    "exchange": contract.get("exchange", "NFO"),
+                    "tradingsymbol": contract["tradingsymbol"],
+                    "token": int(contract["instrument_token"]),
+                    "tick_size": float(contract["tick_size"]),
+                    "opt_type": opt_type,
+                    "strike_mode": strike_mode,
+                    "strike": float(contract["strike"]),
+                    "side": "BUY",
+                    "qty": qty,
+                    "lot_size": lot_size,
+                    "entry_price": buy_px,
+                    "last_ltp": buy_px,
+                },
+            }
+            self.s4_entered_today.add(sym)
+            self.s4_entries_count[sym] = int(self.s4_entries_count.get(sym, 0)) + 1
+            if signal_info.get("base_bucket_ts"):
+                buckets = self.s4_used_buckets.setdefault(sym, [])
+                if signal_info["base_bucket_ts"] not in buckets:
+                    buckets.append(signal_info["base_bucket_ts"])
+            self.s4_reentry_watch.pop(sym, None)
+            self.peak_capital_deployed += cap_deployed
+            self._save_state()
+
+        sub_tokens = [int(contract["instrument_token"])]
+        if fut:
+            sub_tokens.append(int(fut["instrument_token"]))
+        self._subscribe_tokens(sub_tokens)
+        return True, (
+            f"[S4 {sym} {opt_type}] BUY {lots}L {contract['tradingsymbol']}@{buy_px:.2f} | "
+            f"SL_30M={sl_lvl:.2f} ({sl_mode}) | {signal_info.get('reason', '')}"
+        )
+
+    def run_strategy_4_scan(self, force: bool = False) -> tuple[bool, str]:
+        """Run Strategy 4 afternoon multi-index 30m base-breakout scan (whichever 2 meet first)."""
+        if not self.s4_cfg.get("enabled", True):
+            return False, "Strategy 4 is disabled in config."
+        can_trade, gate_msg = self._can_open_new_trade()
+        if not can_trade:
+            return False, gate_msg
+        if self.paused and not force:
+            return False, "Bot is paused."
+
+        now = datetime.now(tz=IST)
+        hm = now.strftime("%H:%M")
+        today_str = now.strftime("%Y-%m-%d")
+        start_hm = str(self.s4_cfg.get("entry_start_time", "12:15"))
+        cutoff_hm = str(self.s4_cfg.get("entry_cutoff_time", "14:45"))
+        if not force and not (start_hm <= hm <= cutoff_hm):
+            return False, f"Outside Strategy 4 window ({start_hm}-{cutoff_hm}, now {hm})."
+
+        underlyings = [
+            str(u).strip().upper()
+            for u in (self.s4_cfg.get("underlyings") or ["NIFTY", "BANKNIFTY", "SENSEX"])
+        ]
+        skip_0dte = bool(self.s4_cfg.get("skip_0dte", False))
+        max_entries = max(1, int(self.s4_cfg.get("max_entries_per_day", 1)))
+        max_open = max(1, int(self.s4_cfg.get("max_open_positions", 2)))
+        max_total_entries = int(self.s4_cfg.get("max_total_entries_per_day", 2))
+
+        entered = []
+        notes = []
+        for sym in underlyings:
+            with self.lock:
+                total_s4_entries = sum(int(v) for v in self.s4_entries_count.values())
+                if max_total_entries > 0 and total_s4_entries >= max_total_entries:
+                    notes.append(f"Hard max total Strategy 4 entries reached ({total_s4_entries}/{max_total_entries})")
+                    break
+                open_s4_cnt = sum(1 for p in self.positions.values() if p.get("strategy") == "S4")
+                if open_s4_cnt >= max_open:
+                    notes.append(f"Max open Strategy 4 positions reached ({open_s4_cnt}/{max_open})")
+                    break
+                if f"S4:{sym}" in self.positions:
+                    continue
+                done_cnt = int(self.s4_entries_count.get(sym, 0))
+                used_b = list(self.s4_used_buckets.get(sym) or [])
+
+            if done_cnt >= max_entries:
+                notes.append(f"{sym}: max daily entries reached ({done_cnt}/{max_entries})")
+                continue
+
+            if skip_0dte:
+                act_exp = self.catalog.get_active_option_expiry(sym)
+                if act_exp == today_str:
+                    notes.append(f"{sym}: skipped 0DTE ({act_exp})")
+                    continue
+
+            sig_info, sig_msg = self._evaluate_s4_index_signal(sym)
+            opt_type = sig_info.get("signal") if sig_info else None
+            if not opt_type:
+                notes.append(sig_msg)
+                continue
+
+            base_bucket = sig_info.get("base_bucket_ts")
+            if base_bucket and base_bucket in used_b:
+                notes.append(f"{sym}: base {base_bucket} already traded")
+                continue
+
+            ok, msg = self._enter_strategy_4_option(
+                sym,
+                opt_type,
+                sig_info,
+                entry_num=done_cnt + 1,
+                tag="S4_INITIAL" if done_cnt == 0 else "S4_BASE_REENTRY",
+            )
+            (entered if ok else notes).append(msg)
+
+        if entered:
+            return True, "Strategy 4: " + " ; ".join(entered)
+        return False, "; ".join(notes) if notes else "Strategy 4: no new entries."
+
+    def _monitor_strategy_4(self, pos: dict, hm: str, unreal: float) -> None:
+        """
+        Enforce Strategy 4 exit rules:
+          1. EOD square-off at exit_time (15:15)
+          2. Optional early +pts target (disabled when target_option_points <= 0)
+          3. Multi-lot trailing (+20%->1.10x, +40%->1.20x, +60% final) when multi_lot_trailing_enabled=True
+          4. On completed 5m bar of underlying future: rolling 30m Low/High SL
+          5. After 30m: EMA(C,5) vs H14/L14 exit, bypassed once L1 (+20%) hits when bypass_ema_after_l1=True
+        """
+        pos_id = pos["id"]
+        exit_hm = str(self.s4_cfg.get("exit_time", "15:15"))
+        if hm >= exit_hm:
+            self.exit_position(pos_id, reason=f"S4_EOD_{exit_hm}")
+            return
+
+        target_pts = float(self.s4_cfg.get("target_option_points", 0.0))
+        early_mins = float(self.s4_cfg.get("early_target_window_minutes", 30.0))
+        early_only = bool(self.s4_cfg.get("early_target_window_only", True))
+        mins_held = (time.time() - float(pos.get("entry_ts", time.time()))) / 60.0
+
+        main_leg = pos.get("main_leg") or {}
+        entry_px = float(main_leg.get("entry_price") or 0.0)
+        last_ltp = float(main_leg.get("last_ltp", entry_px))
+        opt_pts = last_ltp - entry_px
+        if target_pts > 0 and opt_pts >= target_pts and (mins_held < early_mins or not early_only):
+            self.exit_position(pos_id, reason=f"S4_TP_{int(target_pts)}PTS")
+            return
+
+        ml_enabled = bool(self.s4_cfg.get("multi_lot_trailing_enabled", True))
+        tp_pct = float(self.s4_cfg.get("profit_target_pct", 60.0))
+        if ml_enabled and self._process_multi_lot_trailing(pos, tag_prefix="S4_ML", tp_pct=tp_pct):
+            return
+
+        fut_tok = pos.get("fut_token")
+        if not fut_tok:
+            return
+        fut_exch = str(pos.get("fut_exchange") or "NFO")
+        df = fetch_5m_candles(self.mconnect, fut_exch, int(fut_tok))
+        min_bars = int(self.s4_cfg.get("min_bars_in_30m", 4))
+        binfo = evaluate_30m_base_breakout(df, max_base_range_pct=None, min_bars_in_30m=min_bars)
+        if not binfo or binfo["bar_ts"] == pos.get("s4_last_exit_check_bar"):
+            return
+
+        opt_type = pos["opt_type"]
+        sl_mode = str(pos.get("s4_sl_mode") or self.s4_cfg.get("sl_mode", "ROLLING_30M")).strip().upper()
+        with self.lock:
+            pos["s4_last_exit_check_bar"] = binfo["bar_ts"]
+            cur_sl = float(pos.get("s4_sl_nifty_level") or (binfo["last_30m_low"] if opt_type == "CE" else binfo["last_30m_high"]))
+            if sl_mode == "ROLLING_30M":
+                if opt_type == "CE":
+                    cur_sl = max(cur_sl, float(binfo["last_30m_low"]))
+                else:
+                    cur_sl = min(cur_sl, float(binfo["last_30m_high"]))
+                pos["s4_sl_nifty_level"] = round(cur_sl, 2)
+            self._save_state()
+
+        close_5m = float(binfo["close_5m"])
+        if opt_type == "CE" and close_5m <= cur_sl:
+            self.exit_position(pos_id, reason=f"S4_SL_30M_LOW_{cur_sl:.1f}")
+            return
+        if opt_type == "PE" and close_5m >= cur_sl:
+            self.exit_position(pos_id, reason=f"S4_SL_30M_HIGH_{cur_sl:.1f}")
+            return
+
+        bypass_ema = bool(self.s4_cfg.get("bypass_ema_after_l1", True))
+        if bypass_ema and int(pos.get("multi_lot_stage", 0)) > 0:
+            return
+
+        if mins_held >= early_mins:
+            exit_mode = str(self.s4_cfg.get("exit_after_30m_ema_mode", "H14_OR_L14")).strip().upper()
+            cross_dir, cross_rsn, _ = evaluate_ema_crossover(df, confirm_mode=exit_mode)
+            want_exit = "BEARISH" if opt_type == "CE" else "BULLISH"
+            if cross_dir == want_exit:
+                self.exit_position(pos_id, reason=f"S4_EMA_{cross_rsn}")
+
+    # ------------------------------------------------------------------
     # Lifecycle & Status Dashboard
     # ------------------------------------------------------------------
 
@@ -1459,14 +1858,20 @@ class LaxmiStrategyManager:
             "S1": bool(self.s1_cfg.get("enabled", True)),
             "S2": bool(self.s2_cfg.get("enabled", True)),
             "S3": bool(self.s3_cfg.get("enabled", True)),
+            "S4": bool(self.s4_cfg.get("enabled", True)),
         }
 
     def set_strategy_enabled(self, target: str, enabled: bool) -> tuple[bool, str]:
         """Enable or disable one, multiple ('1,3'), or 'all' strategies dynamically."""
-        cfg_map = {"1": self.s1_cfg, "S1": self.s1_cfg, "2": self.s2_cfg, "S2": self.s2_cfg, "3": self.s3_cfg, "S3": self.s3_cfg}
+        cfg_map = {
+            "1": self.s1_cfg, "S1": self.s1_cfg,
+            "2": self.s2_cfg, "S2": self.s2_cfg,
+            "3": self.s3_cfg, "S3": self.s3_cfg,
+            "4": self.s4_cfg, "S4": self.s4_cfg,
+        }
         toks = [t.strip().upper() for t in str(target).replace("+", ",").split(",") if t.strip()]
         if not toks or "ALL" in toks:
-            toks = ["S1", "S2", "S3"]
+            toks = ["S1", "S2", "S3", "S4"]
 
         changed = []
         for tok in toks:
@@ -1476,7 +1881,7 @@ class LaxmiStrategyManager:
                 if label not in changed:
                     changed.append(label)
         if not changed:
-            return False, f"Unknown strategy selector '{target}'. Use 1, 2, 3, 1,2,3, or all."
+            return False, f"Unknown strategy selector '{target}'. Use 1, 2, 3, 4, 1,2,3,4, or all."
         state_word = "ENABLED" if enabled else "DISABLED"
         return True, f"{', '.join(changed)} {state_word}. Active: {self.get_strategy_states()}"
 

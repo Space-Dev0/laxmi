@@ -33,9 +33,16 @@ class MockResp:
 
 
 class FakeMConnect:
-    def __init__(self, prices: dict[str, float], candles: list | None = None, fail_symbol: str | None = None):
+    def __init__(
+        self,
+        prices: dict[str, float],
+        candles: list | None = None,
+        fail_symbol: str | None = None,
+        candles_by_token: dict[str, list] | None = None,
+    ):
         self.prices = prices
         self.candles = candles or []
+        self.candles_by_token = {str(k): v for k, v in (candles_by_token or {}).items()}
         self.fail_symbol = fail_symbol
         self.orders = []
 
@@ -51,7 +58,8 @@ class FakeMConnect:
         return self.get_ohlc(keys)
 
     def get_historical_chart(self, seg, tok, interval, frm, to):
-        return MockResp({"status": "success", "data": {"candles": self.candles}})
+        rows = self.candles_by_token.get(str(tok), self.candles)
+        return MockResp({"status": "success", "data": {"candles": rows}})
 
     def get_intraday_chart(self, seg_id, tok, interval):
         return MockResp({"status": "success", "data": {"candles": []}})
@@ -1237,4 +1245,474 @@ def test_opencharts_bridge_endpoints_and_conformance(base_cfg, sample_csv, tmp_p
         assert "S2:ABB" not in mgr.positions
     finally:
         bridge.stop()
+
+
+def _make_s4_csv(tmp_path, nf_days=4, bn_days=15):
+    now_d = datetime.now(tz=IST).date()
+    nf_exp = (now_d + timedelta(days=nf_days)).strftime("%Y-%m-%d")
+    bn_exp = (now_d + timedelta(days=bn_days)).strftime("%Y-%m-%d")
+    rows = [
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        f"90001,90001,NIFTY26DECFUT,NIFTY,,{bn_exp},0,0.10,65,XX,NFO,NFO",
+        f"90002,90002,BANKNIFTY26DECFUT,BANKNIFTY,,{bn_exp},0,0.20,30,XX,NFO,NFO",
+        f"90003,90003,FINNIFTY26DECFUT,FINNIFTY,,{bn_exp},0,0.05,60,XX,NFO,NFO",
+        f"90004,90004,SENSEX26DECFUT,SENSEX,,{bn_exp},0,0.20,25,XX,BFO,BFO",
+        f"90005,90005,MIDCPNIFTY26DECFUT,MIDCPNIFTY,,{bn_exp},0,0.05,120,XX,NFO,NFO",
+    ]
+    tok = 91000
+    for i in range(-6, 7):
+        k = 25000 + i * 50
+        for ot in ("CE", "PE"):
+            tok += 1
+            rows.append(f"{tok},{tok},NIFTY26W{k}{ot},NIFTY,,{nf_exp},{k},0.05,65,{ot},NFO,NFO")
+        kb = 60000 + i * 100
+        for ot in ("CE", "PE"):
+            tok += 1
+            rows.append(f"{tok},{tok},BANKNIFTY26D{kb}{ot},BANKNIFTY,,{bn_exp},{kb},0.05,30,{ot},NFO,NFO")
+        kf = 27000 + i * 50
+        for ot in ("CE", "PE"):
+            tok += 1
+            rows.append(f"{tok},{tok},FINNIFTY26D{kf}{ot},FINNIFTY,,{bn_exp},{kf},0.05,60,{ot},NFO,NFO")
+        ks = 84000 + i * 100
+        for ot in ("CE", "PE"):
+            tok += 1
+            rows.append(f"{tok},{tok},SENSEX26W{ks}{ot},SENSEX,,{nf_exp},{ks},0.05,25,{ot},BFO,BFO")
+        km = 12500 + i * 25
+        for ot in ("CE", "PE"):
+            tok += 1
+            rows.append(f"{tok},{tok},MIDCPNIFTY26D{km}{ot},MIDCPNIFTY,,{bn_exp},{km},0.05,120,{ot},NFO,NFO")
+    p = tmp_path / "s4_inst.csv"
+    p.write_text("\n".join(rows), encoding="utf-8")
+    return str(p)
+
+
+def _trend_candles(base_price: float, step: float, atr_amp: float, n: int = 35):
+    base_dt = datetime.now(tz=IST) - timedelta(minutes=5 * n)
+    out = []
+    for i in range(n):
+        c = base_price + i * step
+        o = c - (step * 0.5)
+        h = max(o, c) + atr_amp
+        l = min(o, c) - atr_amp
+        out.append([(base_dt + timedelta(minutes=5 * i)).isoformat(), o, h, l, c, 1000 + i])
+    return out
+
+
+def _s4_base_breakout_candles(
+    direction: str = "CE",
+    base_half_range: float = 15.0,
+    breakout_close: float | None = None,
+    post_closes: list[float] | None = None,
+    center: float = 25000.0,
+):
+    """
+    Build >=28 5m NSE/BSE candles on today's date aligned to 09:15-based 30m buckets:
+      - Warmup bars: 10:15 .. 12:10 (24 bars around center)
+      - Base 30m bar: 12:15 .. 12:40 (6 bars inside [center - base_half_range, center + base_half_range])
+      - Completed breakout bar at 12:45 (+ optional subsequent completed bars)
+      - Trailing live/forming bar (+5m after last completed bar)
+    """
+    d = datetime.now(tz=IST).date()
+    start_dt = datetime(d.year, d.month, d.day, 10, 15, tzinfo=IST)
+    candles = []
+    # 24 warmup bars: 10:15 to 12:10
+    for i in range(24):
+        dt = start_dt + timedelta(minutes=5 * i)
+        candles.append([dt.isoformat(), center, center + 8.0, center - 8.0, center, 1000 + i])
+
+    # 6 bars forming completed 12:15-12:45 base bucket
+    b_start = datetime(d.year, d.month, d.day, 12, 15, tzinfo=IST)
+    for i in range(6):
+        dt = b_start + timedelta(minutes=5 * i)
+        candles.append([dt.isoformat(), center, center + base_half_range, center - base_half_range, center, 2000 + i])
+
+    if breakout_close is None:
+        breakout_close = (center + 25.0) if direction == "CE" else (center - 25.0)
+    t_brk = datetime(d.year, d.month, d.day, 12, 45, tzinfo=IST)
+    candles.append([
+        t_brk.isoformat(),
+        center,
+        max(center, breakout_close) + 2.0,
+        min(center, breakout_close) - 2.0,
+        breakout_close,
+        3000,
+    ])
+
+    last_dt = t_brk
+    for j, cl in enumerate(post_closes or []):
+        last_dt = t_brk + timedelta(minutes=5 * (j + 1))
+        candles.append([last_dt.isoformat(), cl, cl + 4.0, cl - 4.0, cl, 3100 + j])
+
+    # Trailing forming bar (iloc[-1], excluded from iloc[:-1] completed bars)
+    candles.append([(last_dt + timedelta(minutes=5)).isoformat(), breakout_close, breakout_close + 1.0, breakout_close - 1.0, breakout_close, 4000])
+    return candles
+
+
+def test_strategy4_30m_base_breakout_ce_pe_and_base_filter(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    orders = []
+
+    def _ok_ord(**kw):
+        orders.append((kw["tradingsymbol"], kw["transaction_type"], kw["quantity"]))
+        return True, f"OID_{len(orders)}", float(kw["price"]), "OK"
+
+    monkeypatch.setattr(eng, "place_strategy_order", _ok_ord)
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    prices = {
+        "NIFTY26DECFUT": 25030.0,
+        "NIFTY26W25050CE": 140.0,
+        "NIFTY26W25000CE": 160.0,
+        "NIFTY26W25000PE": 135.0,
+        "NIFTY26W24950PE": 110.0,
+    }
+    cfg = dict(base_cfg)
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY"],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "skip_0dte": False,
+        "target_option_points": 50.0,
+        "early_target_window_minutes": 30,
+        "early_target_window_only": True,
+        "exit_after_30m_ema_mode": "H14_OR_L14",
+        "sl_mode": "ROLLING_30M",
+        "max_entries_per_day": 2,
+    }
+
+    # 1. Wide prev 30m bar (+/- 60 pts = 120 pts / 0.48% > 0.35%) must NOT enter
+    wide_candles = _s4_base_breakout_candles(direction="CE", base_half_range=60.0, breakout_close=25045.0)
+    mgr_wide = LaxmiStrategyManager(
+        FakeMConnect(dict(prices), candles=wide_candles),
+        cfg,
+        instrument_csv=csv_path,
+        state_file=str(tmp_path / "s4_wide.json"),
+    )
+    ok_w, msg_w = mgr_wide.run_strategy_4_scan(force=True)
+    assert ok_w is False and "No base" in msg_w
+    assert "S4:NIFTY" not in mgr_wide.positions
+
+    # 2. Tight consolidation base (+/- 15 pts = 30 pts / 0.12% <= 0.35%) -> CE entry > (25015+25000)/2 = 25007.5
+    bull_candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0)
+    mgr_ce = LaxmiStrategyManager(
+        FakeMConnect(dict(prices), candles=bull_candles),
+        cfg,
+        instrument_csv=csv_path,
+        state_file=str(tmp_path / "s4_ce.json"),
+    )
+    ok_ce, _ = mgr_ce.run_strategy_4_scan(force=True)
+    assert ok_ce is True and "S4:NIFTY" in mgr_ce.positions
+    pos_ce = mgr_ce.positions["S4:NIFTY"]
+    assert pos_ce["opt_type"] == "CE"
+    assert pos_ce["main_leg"]["strike"] == 25050.0
+    assert pos_ce["main_leg"]["qty"] == 130  # 2 lots * 65
+    assert pos_ce["s4_sl_nifty_level"] == 24985.0  # prev 30m Low
+
+    # Duplicate entry on SAME 30m base bucket must be blocked even after exit
+    mgr_ce.exit_position("S4:NIFTY", reason="MANUAL_TEST")
+    ok_dup, msg_dup = mgr_ce.run_strategy_4_scan(force=True)
+    assert ok_dup is False and "already traded" in msg_dup
+
+    # 3. Bearish 5m close < prev 30m (L+O)/2 = (24985+25000)/2 = 24992.5 -> PE entry with SL = 25015.0 High
+    prices_pe = dict(prices, NIFTY26DECFUT=24970.0)
+    bear_candles = _s4_base_breakout_candles(direction="PE", base_half_range=15.0, breakout_close=24970.0)
+    mgr_pe = LaxmiStrategyManager(
+        FakeMConnect(prices_pe, candles=bear_candles),
+        cfg,
+        instrument_csv=csv_path,
+        state_file=str(tmp_path / "s4_pe.json"),
+    )
+    ok_pe, _ = mgr_pe.run_strategy_4_scan(force=True)
+    assert ok_pe is True and "S4:NIFTY" in mgr_pe.positions
+    pos_pe = mgr_pe.positions["S4:NIFTY"]
+    assert pos_pe["opt_type"] == "PE"
+    assert pos_pe["main_leg"]["strike"] == 24950.0
+    assert pos_pe["main_leg"]["qty"] == 130
+    assert pos_pe["s4_sl_nifty_level"] == 25015.0  # prev 30m High
+
+
+def test_strategy4_early_50pt_target_sl_30m_and_post30m_ema_exit(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+
+    cfg = dict(base_cfg)
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY"],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "skip_0dte": False,
+        "target_option_points": 50.0,
+        "early_target_window_minutes": 30,
+        "early_target_window_only": True,
+        "exit_after_30m_ema_mode": "H14_OR_L14",
+        "sl_mode": "ENTRY_BASE",
+        "max_entries_per_day": 2,
+    }
+
+    # 1. Early +50 pts target inside first 30 min -> exits S4_TP_50PTS
+    prices = {"NIFTY26DECFUT": 25030.0, "NIFTY26W25050CE": 140.0}
+    fk1 = FakeMConnect(prices, candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0))
+    mgr1 = LaxmiStrategyManager(fk1, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_tp50.json"))
+    ok1, _ = mgr1.run_strategy_4_scan(force=True)
+    assert ok1 and "S4:NIFTY" in mgr1.positions
+    fk1.prices["NIFTY26W25050CE"] = mgr1.positions["S4:NIFTY"]["main_leg"]["entry_price"] + 52.0
+    unreal1, _ = mgr1._compute_position_mtm(mgr1.positions["S4:NIFTY"])
+    mgr1._monitor_strategy_4(mgr1.positions["S4:NIFTY"], "12:55", unreal1)
+    assert "S4:NIFTY" not in mgr1.positions
+    assert mgr1.daily_realized_pnl > 6000.0
+
+    # 2. 5m close below prev 30m Low (24985) -> exits via S4_SL_30M_LOW
+    fk2 = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25025.0))
+    mgr2 = LaxmiStrategyManager(fk2, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_sl.json"))
+    ok2, _ = mgr2.run_strategy_4_scan(force=True)
+    assert ok2 and "S4:NIFTY" in mgr2.positions
+    fk2.candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25025.0, post_closes=[24980.0])
+    mgr2._monitor_strategy_4(mgr2.positions["S4:NIFTY"], "12:55", -1000.0)
+    assert "S4:NIFTY" not in mgr2.positions
+
+    # 3. After 30m held: EMA(C,5) crosses below EMA(H,14)/EMA(L,14) -> exits via S4_EMA_*
+    # Push spot slightly above prev 30m low (24992) yet sharply down enough from rally peak so EMA(5) < EMA(L,14)
+    fk3 = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25060.0))
+    mgr3 = LaxmiStrategyManager(fk3, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_ema.json"))
+    ok3, _ = mgr3.run_strategy_4_scan(force=True)
+    assert ok3 and "S4:NIFTY" in mgr3.positions
+    # First <30m: EMA cross should NOT exit early
+    mgr3.positions["S4:NIFTY"]["entry_ts"] = time.time() - (10 * 60)
+    fk3.candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25060.0, post_closes=[25080.0, 24996.0])
+    mgr3._monitor_strategy_4(mgr3.positions["S4:NIFTY"], "12:55", 200.0)
+    assert "S4:NIFTY" in mgr3.positions
+    # Wait another bar at >= 35m held: EMA(C,5) crosses below EMA(L,14) above SL (24985) -> exits cleanly
+    mgr3.positions["S4:NIFTY"]["entry_ts"] = time.time() - (35 * 60)
+    fk3.candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25060.0, post_closes=[25080.0, 25040.0, 24995.0])
+    mgr3._monitor_strategy_4(mgr3.positions["S4:NIFTY"], "13:20", 100.0)
+    assert "S4:NIFTY" not in mgr3.positions
+
+
+def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    orders = []
+
+    def _ok_ord(**kw):
+        orders.append((kw["exchange"], kw["tradingsymbol"], kw["transaction_type"], kw["quantity"], kw.get("tag")))
+        return True, f"OID_{len(orders)}", float(kw["price"]), "OK"
+
+    monkeypatch.setattr(eng, "place_strategy_order", _ok_ord)
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+
+    prices = {
+        "NIFTY26DECFUT": 25005.0,
+        "BANKNIFTY26DECFUT": 60080.0,
+        "FINNIFTY26DECFUT": 27040.0,
+        "SENSEX26DECFUT": 84120.0,
+        "MIDCPNIFTY26DECFUT": 12525.0,
+        "BANKNIFTY26D60100CE": 400.0,
+        "FINNIFTY26D27050CE": 200.0,
+        "SENSEX26W84100CE": 500.0,
+        "MIDCPNIFTY26D12525CE": 120.0,
+    }
+    # NIFTY has NO breakout (flat at center 25000); BANKNIFTY (CE), SENSEX (CE, BFO), FINNIFTY (CE) break out
+    candles_by_tok = {
+        "90001": _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25000.0, center=25000.0),
+        "90002": _s4_base_breakout_candles(direction="CE", base_half_range=40.0, breakout_close=60120.0, center=60000.0),
+        "90003": _s4_base_breakout_candles(direction="CE", base_half_range=20.0, breakout_close=27060.0, center=27000.0),
+        "90004": _s4_base_breakout_candles(direction="CE", base_half_range=50.0, breakout_close=84160.0, center=84000.0),
+        "90005": _s4_base_breakout_candles(direction="CE", base_half_range=10.0, breakout_close=12530.0, center=12500.0),
+    }
+
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "multi_lot_trailing": {
+            "leg_1": {"book_profit_pct": 20.0, "runner_sl_multiplier": 1.10},
+            "leg_2": {"book_profit_pct": 40.0, "runner_sl_multiplier": 1.20},
+            "leg_3": {"book_profit_pct": 60.0},
+        },
+    }
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY", "BANKNIFTY", "SENSEX"],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 3,
+        "max_open_positions": 2,
+        "max_entries_per_day": 1,
+        "max_total_entries_per_day": 2,
+        "max_base_range_pct": 0.30,
+        "min_bars_in_30m": 4,
+        "skip_0dte": False,
+        "target_option_points": 0.0,
+        "early_target_window_minutes": 30,
+        "early_target_window_only": True,
+        "multi_lot_trailing_enabled": True,
+        "profit_target_pct": 60.0,
+        "bypass_ema_after_l1": True,
+        "exit_after_30m_ema_mode": "H14_OR_L14",
+        "sl_mode": "ENTRY_BASE",
+    }
+
+    fk = FakeMConnect(prices, candles_by_token=candles_by_tok)
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_multi.json"))
+    ok, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok is True
+    # Whichever 2 met first: BANKNIFTY & SENSEX (NIFTY had no breakout; FINNIFTY & MIDCPNIFTY capped out at max_open=2)
+    assert set(mgr.positions.keys()) == {"S4:BANKNIFTY", "S4:SENSEX"}
+    p_bn = mgr.positions["S4:BANKNIFTY"]
+    p_sx = mgr.positions["S4:SENSEX"]
+    assert p_bn["main_leg"]["qty"] == 90  # 3 * 30
+    assert p_sx["main_leg"]["exchange"] == "BFO" and p_sx["main_leg"]["qty"] == 75  # 3 * 25
+
+    # L1 (+20%) partial close on BANKNIFTY -> books 1 lot (30 qty), ratchets SL to 1.10x, keeps 60 qty
+    bn_epx = p_bn["main_leg"]["entry_price"]
+    fk.prices["BANKNIFTY26D60100CE"] = round(bn_epx * 1.25, 2)
+    unreal, _ = mgr._compute_position_mtm(p_bn)
+    mgr._monitor_strategy_4(p_bn, "12:55", unreal)
+    assert p_bn["multi_lot_stage"] == 1
+    assert p_bn["main_leg"]["qty"] == 60
+    assert p_bn["runner_sl_price"] == round(bn_epx * 1.10, 2)
+
+    # Post-30m bearish EMA crossover on BANKNIFTY must be BYPASSED because L1 (+20%) already hit!
+    p_bn["entry_ts"] = time.time() - (40 * 60)
+    fk.candles_by_token["90002"] = _s4_base_breakout_candles(
+        direction="CE", base_half_range=40.0, breakout_close=60120.0, post_closes=[60150.0, 60020.0, 59970.0], center=60000.0
+    )
+    fk.prices["BANKNIFTY26D60100CE"] = round(bn_epx * 1.15, 2)  # above runner_sl (1.10x) & NIFTY/BN above base_low 59960
+    unreal2, _ = mgr._compute_position_mtm(p_bn)
+    mgr._monitor_strategy_4(p_bn, "13:30", unreal2)
+    assert "S4:BANKNIFTY" in mgr.positions
+
+    # Now hit +65% -> closes L2 (+40%) + final L3 (+60%) cleanly; BANKNIFTY max_entries_per_day=1 prevents re-entry
+    fk.prices["BANKNIFTY26D60100CE"] = round(bn_epx * 1.65, 2)
+    unreal3, _ = mgr._compute_position_mtm(p_bn)
+    mgr._monitor_strategy_4(p_bn, "13:45", unreal3)
+    assert "S4:BANKNIFTY" not in mgr.positions
+    assert mgr.s4_entries_count["BANKNIFTY"] == 1
+    assert mgr.daily_realized_pnl > 18000.0
+
+    # Hard max_total_entries_per_day=2 blocks even NIFTY when NIFTY later breaks out (even after BANKNIFTY closed)
+    fk.candles_by_token["90001"] = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0, center=25000.0)
+    ok2, msg2 = mgr.run_strategy_4_scan(force=True)
+    assert ok2 is False and "2/2" in msg2
+    assert set(mgr.positions.keys()) == {"S4:SENSEX"}
+
+    # Verify live config.yaml matches Rs. 2,00,000 Balanced Max Return production settings
+    live_cfg = main.load_config()
+    assert live_cfg["defaults"]["total_capital_limit"] == 200000.0
+    assert live_cfg["defaults"]["max_losses_per_day"] == 3
+    live_s1 = live_cfg["strategy_1_auto_call"]
+    assert live_s1["max_open_positions"] == 2
+    assert live_s1["min_entry_atr_pct"] == 0.28
+    assert live_s1["max_total_capital_budget"] == 60000.0
+    assert live_s1["autofit_lots_to_budget"] is True
+    live_s4 = live_cfg["strategy_4_afternoon_ratio"]
+    assert live_s4["underlyings"] == ["NIFTY", "BANKNIFTY", "SENSEX"]
+    assert live_s4["lots"] == 6
+    assert live_s4["autofit_lots_to_budget"] is True
+    assert live_s4["max_open_positions"] == 2
+    assert live_s4["max_entries_per_day"] == 1
+    assert live_s4["max_total_entries_per_day"] == 2
+    assert live_s4["max_base_range_pct"] == 0.35
+    assert live_s4["bypass_ema_after_l1"] is True
+
+
+def test_capital_budget_autofit_and_s4_6lot_single_final_exit(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    orders = []
+
+    def _ok_ord(**kw):
+        orders.append((kw["tradingsymbol"], kw["transaction_type"], kw["quantity"], kw.get("tag")))
+        return True, f"OID_{len(orders)}", float(kw["price"]), "OK"
+
+    monkeypatch.setattr(eng, "place_strategy_order", _ok_ord)
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+
+    # Prices: NIFTY 25050CE @ 140 (1L = 9,100; 6L = 54,600), BANKNIFTY 60100CE @ 600 (1L = 18,000; 6L = 108,000)
+    prices = {
+        "NIFTY26DECFUT": 25030.0,
+        "BANKNIFTY26DECFUT": 60080.0,
+        "NIFTY26W25050CE": 140.0,
+        "BANKNIFTY26D60100CE": 600.0,
+    }
+    candles_by_tok = {
+        "90001": _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0, center=25000.0),
+        "90002": _s4_base_breakout_candles(direction="CE", base_half_range=40.0, breakout_close=60120.0, center=60000.0),
+    }
+
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "total_capital_limit": 150000.0,  # Tight pool so BANKNIFTY 6L (108k) auto-fits after NIFTY 6L (54.6k)
+        "multi_lot_trailing": {
+            "leg_1": {"book_profit_pct": 20.0, "runner_sl_multiplier": 1.10},
+            "leg_2": {"book_profit_pct": 40.0, "runner_sl_multiplier": 1.20},
+            "leg_3": {"book_profit_pct": 60.0},
+        },
+    }
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY", "BANKNIFTY", "SENSEX"],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 6,
+        "autofit_lots_to_budget": True,
+        "max_open_positions": 2,
+        "max_entries_per_day": 1,
+        "max_total_entries_per_day": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "skip_0dte": False,
+        "target_option_points": 0.0,
+        "multi_lot_trailing_enabled": True,
+        "profit_target_pct": 60.0,
+        "bypass_ema_after_l1": True,
+        "exit_after_30m_ema_mode": "H14_OR_L14",
+        "sl_mode": "ENTRY_BASE",
+    }
+
+    fk = FakeMConnect(prices, candles_by_token=candles_by_tok)
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_6lot.json"))
+    ok, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok is True
+    assert set(mgr.positions.keys()) == {"S4:NIFTY", "S4:BANKNIFTY"}
+    p_nf = mgr.positions["S4:NIFTY"]
+    p_bn = mgr.positions["S4:BANKNIFTY"]
+    assert p_nf["lots"] == 6 and p_nf["main_leg"]["qty"] == 390  # 6 * 65
+    # Free after NIFTY (~54.9k): ~95.1k -> BANKNIFTY auto-fits from 6L (108k) to 5L (150 * 600 = 90k <= 95.1k)
+    assert p_bn["lots"] == 5 and p_bn["main_leg"]["qty"] == 150
+    assert mgr._current_deployed_capital() <= 150000.0
+
+    # Test 6L single final exit at +62%: L1 (+20%) books 65, L2 (+40%) books 65, then L3 (+60%, sl_mult=None) exits ALL 260 in ONE call!
+    nf_epx = p_nf["main_leg"]["entry_price"]
+    orders.clear()
+    fk.prices["NIFTY26W25050CE"] = round(nf_epx * 1.65, 2)
+    unreal, _ = mgr._compute_position_mtm(p_nf)
+    mgr._monitor_strategy_4(p_nf, "13:00", unreal)
+    assert "S4:NIFTY" not in mgr.positions
+    sell_qtys = [q for sym, side, q, _ in orders if sym == "NIFTY26W25050CE" and side == "SELL"]
+    assert sell_qtys == [65, 65, 260]
+
+
 

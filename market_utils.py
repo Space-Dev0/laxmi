@@ -196,7 +196,7 @@ def fetch_5m_candles(mconnect, exchange: str, token: int, lookback_days: int = 5
     except Exception as e:
         log.debug(f"Historical chart fetch warning for {exchange}:{token}: {e}")
 
-    seg_id = "2" if exchange.upper() == "NFO" else "1"
+    seg_id = {"NSE": "1", "NFO": "2", "CDS": "3", "BSE": "4", "BFO": "5"}.get(exchange.upper(), "2")
     try:
         r_intra = mconnect.get_intraday_chart(seg_id, str(token), "5minute")
         js = r_intra.json() if hasattr(r_intra, "json") else r_intra
@@ -309,6 +309,7 @@ def evaluate_ema_crossover(
     """
     Check the last completed 5m candle (iloc[-2] vs iloc[-3]) for crossover signals:
       - FIRST_MET  : EMA(Close,5) crosses EMA(H,14), EMA(C,20), or EMA(L,14)
+      - H14_OR_L14 : EMA(Close,5) crosses EMA(H,14) or EMA(L,14)
       - C20_OR_L14 : EMA(Close,5) crosses EMA(C,20) or EMA(L,14)
       - L14_ONLY   : EMA(Close,5) crosses EMA(L,14)
       - H14_ONLY   : EMA(Close,5) crosses EMA(H,14)
@@ -325,6 +326,8 @@ def evaluate_ema_crossover(
 
     if mode == "C20_OR_L14":
         refs = [("ema_c20", "EMA(C,20)"), ("ema_l14", "EMA(L,14)")]
+    elif mode == "H14_OR_L14":
+        refs = [("ema_h14", "EMA(H,14)"), ("ema_l14", "EMA(L,14)")]
     elif mode == "L14_ONLY":
         refs = [("ema_l14", "EMA(L,14)")]
     elif mode == "H14_ONLY":
@@ -403,6 +406,96 @@ def evaluate_ema_regime(
     if ema_fast < bear_thresh:
         return "BEARISH", ema_fast, ema_slow, bar_ts
     return None, ema_fast, ema_slow, bar_ts
+
+
+def evaluate_30m_base_breakout(
+    df: pd.DataFrame | None,
+    max_base_range_pct: float | None = 0.35,
+    min_bars_in_30m: int = 4,
+) -> dict | None:
+    """
+    Evaluate previous completed 30m NSE bar (09:15-aligned) vs latest completed 5m candle (iloc[-2]):
+      - Consolidation base: prev 30m range% ((H-L)/C * 100) <= max_base_range_pct
+      - CE signal: is_base and 5m close > (prev30m_H + prev30m_C) / 2; SL ref = prev30m_L
+      - PE signal: is_base and 5m close < (prev30m_L + prev30m_O) / 2; SL ref = prev30m_H
+    Returns dict with signal, bar_ts, base_bucket_ts, close_5m, last_30m_low, last_30m_high, etc.
+    """
+    if df is None or len(df) < 3:
+        return None
+
+    completed = df.iloc[:-1].copy()
+    completed["bucket30"] = (completed["dt"] - timedelta(minutes=15)).dt.floor("30min") + timedelta(minutes=15)
+    completed["sess_date"] = completed["dt"].dt.date
+
+    curr_row = completed.iloc[-1]
+    curr_bucket = curr_row["bucket30"]
+    curr_date = curr_row["sess_date"]
+    close_5m = float(curr_row["close"])
+    bar_ts = curr_row["dt"].isoformat()
+
+    bars30 = (
+        completed.groupby(["sess_date", "bucket30"], sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            bar_count=("close", "count"),
+        )
+        .reset_index()
+    )
+    valid_same_day = bars30[
+        (bars30["sess_date"] == curr_date)
+        & (bars30["bucket30"] < curr_bucket)
+        & (bars30["bar_count"] >= max(1, int(min_bars_in_30m)))
+    ]
+    prev_30s = valid_same_day if not valid_same_day.empty else bars30[
+        (bars30["bucket30"] < curr_bucket)
+        & (bars30["bar_count"] >= max(1, int(min_bars_in_30m)))
+    ]
+    if prev_30s.empty:
+        return None
+
+    prev_30 = prev_30s.iloc[-1]
+    o30 = float(prev_30["open"])
+    h30 = float(prev_30["high"])
+    l30 = float(prev_30["low"])
+    c30 = float(prev_30["close"])
+    base_range_pct = ((h30 - l30) / c30) * 100.0 if c30 > 0 else 999.0
+    max_bp = float(max_base_range_pct) if max_base_range_pct is not None and float(max_base_range_pct) > 0 else None
+    is_base = max_bp is None or base_range_pct <= max_bp
+
+    bull_level = (h30 + c30) / 2.0
+    bear_level = (l30 + o30) / 2.0
+    signal = None
+    if is_base and close_5m > bull_level:
+        signal = "CE"
+        reason = f"Base({base_range_pct:.2f}%<={max_bp:.2f}%) 5m close {close_5m:.2f} > 30m (H+C)/2 {bull_level:.2f}" if max_bp else f"5m close {close_5m:.2f} > 30m (H+C)/2 {bull_level:.2f}"
+    elif is_base and close_5m < bear_level:
+        signal = "PE"
+        reason = f"Base({base_range_pct:.2f}%<={max_bp:.2f}%) 5m close {close_5m:.2f} < 30m (L+O)/2 {bear_level:.2f}" if max_bp else f"5m close {close_5m:.2f} < 30m (L+O)/2 {bear_level:.2f}"
+    elif not is_base:
+        reason = f"No base: prev 30m range {base_range_pct:.2f}% > {max_bp:.2f}%"
+    else:
+        reason = f"Inside prev 30m zone: bear<{bear_level:.2f} <= {close_5m:.2f} <= bull>{bull_level:.2f}"
+
+    return {
+        "signal": signal,
+        "bar_ts": bar_ts,
+        "base_bucket_ts": prev_30["bucket30"].isoformat(),
+        "close_5m": close_5m,
+        "base_open": o30,
+        "base_high": h30,
+        "base_low": l30,
+        "base_close": c30,
+        "base_range_pct": round(base_range_pct, 4),
+        "is_base": is_base,
+        "bull_level": round(bull_level, 2),
+        "bear_level": round(bear_level, 2),
+        "last_30m_high": h30,
+        "last_30m_low": l30,
+        "reason": reason,
+    }
 
 
 def verify_order_fill(
