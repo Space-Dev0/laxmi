@@ -2,7 +2,7 @@
 chartink_client.py - Centralized Chartink Screener Client & Session Manager.
 
 Handles:
-1. Chartink authentication with user credentials (megunjan@gmail.com / Gunjan@421).
+1. Chartink authentication with configured credentials (`chartink_auth` / env vars).
 2. Long-lived session cookie persistence in .cache/chartink_session.json.
 3. Manual/direct `ci_session` cookie support for bypassing Google reCAPTCHA.
 4. Universal screener execution (`fetch_screener_candidates`) for all strategies:
@@ -93,8 +93,8 @@ class ChartinkClient:
 
     def __init__(
         self,
-        username="megunjan@gmail.com",
-        password="Gunjan@421",
+        username="",
+        password="",
         ci_session=None,
         cache_file=None,
         snapshot_cache_enabled=True,
@@ -102,8 +102,8 @@ class ChartinkClient:
         snapshot_cache_start_time="09:15",
         snapshot_cache_end_time="15:30",
     ):
-        self.username = str(username or "megunjan@gmail.com").strip()
-        self.password = str(password or "Gunjan@421").strip()
+        self.username = str(username or "").strip()
+        self.password = str(password or "").strip()
         self.cache_file = cache_file or self.CACHE_FILE
         self.snapshot_cache_enabled = bool(snapshot_cache_enabled)
         self.snapshot_cache_dir = str(snapshot_cache_dir or self.SNAPSHOT_CACHE_DIR)
@@ -278,13 +278,11 @@ class ChartinkClient:
         user = str(username or self.username).strip()
         pwd = str(password or self.password).strip()
 
-        # If user identifier starts with /@, strip to clean username or email
-        clean_user = user.lstrip("/").lstrip("@").strip()
-        if clean_user.startswith("gunjan-38") and "@" not in clean_user:
-            # If username passed as gunjan-38, try email first if available, else username
-            login_id = "megunjan@gmail.com"
-        else:
-            login_id = clean_user
+        # Strip optional leading '/' or '@' from username
+        login_id = user.lstrip("/").lstrip("@").strip()
+        if not login_id or not pwd:
+            log.debug("[CHARTINK] Skipping headless login (no Chartink credentials configured).")
+            return False
 
         login_url = "https://chartink.com/login"
         try:
@@ -473,8 +471,8 @@ def get_chartink_client(config=None):
     snap_end = scanner_cfg.get("snapshot_cache_end_time", "15:30")
 
     if _GLOBAL_CHARTINK_CLIENT is None:
-        username = auth_cfg.get("username", "megunjan@gmail.com")
-        password = auth_cfg.get("password", "Gunjan@421")
+        username = auth_cfg.get("username", "")
+        password = auth_cfg.get("password", "")
         ci_session = auth_cfg.get("ci_session") or auth_cfg.get("session_cookie")
         _GLOBAL_CHARTINK_CLIENT = ChartinkClient(
             username=username,

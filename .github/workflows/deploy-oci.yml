@@ -1,0 +1,70 @@
+name: Deploy Laxmi to OCI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_restart:
+        description: "Force restart even if live positions are open during market hours"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies & run pytest
+        run: |
+          uv sync --frozen
+          uv run pytest -v
+
+      - name: Set up Node.js & test OpenCharts
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: opencharts/package-lock.json
+
+      - name: Typecheck, test & build OpenCharts
+        run: |
+          cd opencharts
+          printf 'VITE_ADAPTER=laxmi\n' > .env.local
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npx vitest run src/__tests__/laxmiAdapter.test.ts
+          npm run build
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine restart guard override
+        id: guard
+        run: |
+          if [ "${{ github.event.inputs.force_restart }}" = "true" ]; then
+            echo "force=1" >> "$GITHUB_OUTPUT"
+          elif echo "${{ github.event.head_commit.message }}" | grep -qi '\[force-restart\]'; then
+            echo "force=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "force=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy to OCI ARM64 server over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.OCI_HOST }}
+          username: ${{ secrets.OCI_USER }}
+          key: ${{ secrets.OCI_SSH_KEY }}
+          script_stop: true
+          script: |
+            FORCE_RESTART=${{ steps.guard.outputs.force }} /opt/laxmi/deploy/remote-deploy.sh

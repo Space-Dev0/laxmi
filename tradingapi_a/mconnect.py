@@ -17,7 +17,7 @@ default_log.addHandler(_fh)
 
 class MConnect:
     
-    _default_timeout = 15
+    _default_timeout = (3.05, 8.0)
     
     def __init__(self,api_key=None,access_Token=None,pool=None,timeout=None,debug=True,logger=default_log,disable_ssl=True): 
         self.api_key=api_key
@@ -33,12 +33,12 @@ class MConnect:
         self.default_root_uri=__config__.default_root_uri
         self.routes=__config__.routes
 
-        # Create requests session by default
+        # Create requests session by default with connection pooling
         # Same session to be used by pool connections
         self.request_session = requests.Session()
-        if pool:
-            request_adapter = requests.adapters.HTTPAdapter(**pool)
-            self.request_session.mount("https://", request_adapter)
+        pool_cfg = pool or {"pool_connections": 20, "pool_maxsize": 20}
+        request_adapter = requests.adapters.HTTPAdapter(**pool_cfg)
+        self.request_session.mount("https://", request_adapter)
 
         # disable requests SSL warning
         requests.packages.urllib3.disable_warnings()

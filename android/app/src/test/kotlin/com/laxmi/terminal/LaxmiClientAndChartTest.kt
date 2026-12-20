@@ -1,0 +1,99 @@
+package com.laxmi.terminal
+
+import com.laxmi.terminal.data.LaxmiApiClient
+import com.laxmi.terminal.model.CandleBar
+import com.laxmi.terminal.model.TradeMarker
+import com.laxmi.terminal.ui.chart.mapMarkersToBarIndices
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LaxmiClientAndChartTest {
+
+    @Test
+    fun mapMarkersToBarIndices_snapsArrowsToNearestPriorBar() {
+        val candles = listOf(
+            CandleBar(time = 1000L, open = 100.0, high = 105.0, low = 99.0, close = 104.0),
+            CandleBar(time = 1300L, open = 104.0, high = 108.0, low = 103.0, close = 107.0),
+            CandleBar(time = 1600L, open = 107.0, high = 109.0, low = 101.0, close = 102.0),
+        )
+        val markers = listOf(
+            TradeMarker(id = "m1", time = 1350L, side = "BUY", price = 107.0),
+            TradeMarker(id = "m2", time = 1620L, side = "SELL", price = 102.0),
+        )
+        val mapped = mapMarkersToBarIndices(candles, markers)
+        assertEquals(listOf("m1"), mapped[1]?.map { it.id })
+        assertEquals(listOf("m2"), mapped[2]?.map { it.id })
+    }
+
+    @Test
+    fun apiClient_sendsBearerAuthAndParsesChartBundleAndHealth() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "mode": "PAPER",
+                      "broker_auth_state": "CONNECTED",
+                      "strategies": {"S1": true, "S2": true, "S3": false},
+                      "paused": false,
+                      "shutdown": false,
+                      "daily_losses_count": 1,
+                      "max_losses_per_day": 3,
+                      "daily_loss_cap_reached": false,
+                      "open_count": 1,
+                      "net_day_pnl": 1250.5,
+                      "running_symbols": ["NIFTY", "ABB"]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "symbol": "ABB",
+                      "rootSymbol": "ABB",
+                      "timeframe": "5m",
+                      "candles": [{"time": 1765800000, "open": 7400.0, "high": 7420.0, "low": 7395.0, "close": 7415.0, "volume": 1000.0}],
+                      "indicators": {
+                        "times": [1765800000],
+                        "ema_c5": [7410.0],
+                        "ema_h14": [7418.0],
+                        "ema_c20": [7405.0],
+                        "ema_l14": [7398.0],
+                        "ema_slow": [7405.0],
+                        "adx14": [28.4],
+                        "atr14_pct": [0.31]
+                      },
+                      "markers": [{"id": "mk1", "time": 1765800000, "symbol": "ABB", "tradingsymbol": "ABB26DEC7400CE", "side": "BUY", "quantity": 125, "price": 150.0, "strategy": "S1", "reason": "S1_AUTO_CALL"}]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+
+            val client = LaxmiApiClient()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val health = client.getHealth(baseUrl, "tok-abc").getOrThrow()
+            assertEquals("PAPER", health.mode)
+            assertEquals(true, health.strategies["S1"])
+            assertEquals(false, health.strategies["S3"])
+            assertEquals(listOf("NIFTY", "ABB"), health.runningSymbols)
+
+            val req1 = server.takeRequest()
+            assertEquals("Bearer tok-abc", req1.getHeader("Authorization"))
+
+            val bundle = client.getChartBundle(baseUrl, "tok-abc", "ABB").getOrThrow()
+            assertEquals(1, bundle.candles.size)
+            assertEquals(28.4, bundle.indicators.adx14[0], 0.01)
+            assertTrue(bundle.markers.single().side == "BUY")
+        } finally {
+            server.shutdown()
+        }
+    }
+}

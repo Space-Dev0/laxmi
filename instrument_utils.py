@@ -13,29 +13,41 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def has_active_fo_contracts(csv_path: str, today: date | None = None) -> bool:
-    """Return True if csv_path exists and contains NFO stock options/futures expiring >= today."""
+    """
+    Return True if csv_path exists and contains active current NFO contracts
+    (at least one NIFTY or non-test equity future expiring >= today).
+    """
     if not os.path.exists(csv_path):
         return False
     today = today or datetime.now(tz=IST).date()
+    real_futs = 0
+    has_nifty_fut = False
     try:
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 if row.get("exchange") != "NFO":
                     continue
-                if row.get("instrument_type") not in ("CE", "PE", "XX"):
+                if row.get("instrument_type") != "XX":
+                    continue
+                name = (row.get("name") or "").strip().upper()
+                if not name or name.endswith("NSETEST"):
                     continue
                 exp_str = (row.get("expiry") or "").strip()
                 if not exp_str:
                     continue
                 try:
                     if datetime.strptime(exp_str, "%Y-%m-%d").date() >= today:
-                        return True
+                        real_futs += 1
+                        if name == "NIFTY":
+                            has_nifty_fut = True
+                        if has_nifty_fut and real_futs >= 5:
+                            return True
                 except ValueError:
                     continue
     except Exception as e:
         log.warning(f"Failed checking instrument master freshness: {e}")
-    return False
+    return real_futs >= 1
 
 
 def ensure_fresh_instrument_master(mconnect, csv_path: str = "instrument_master.csv") -> bool:
@@ -115,6 +127,7 @@ class InstrumentCatalog:
         self.options_by_name: dict[str, list[dict]] = {}
         self.eq_by_symbol: dict[str, dict] = {}
         self.by_token: dict[int, dict] = {}
+        self.by_tradingsymbol: dict[str, dict] = {}
         self.reload()
 
     def reload(self) -> None:
@@ -123,6 +136,7 @@ class InstrumentCatalog:
         self.options_by_name.clear()
         self.eq_by_symbol.clear()
         self.by_token.clear()
+        self.by_tradingsymbol.clear()
 
         if not os.path.exists(self.csv_path):
             log.warning(f"Instrument master not found at {self.csv_path}")
@@ -153,6 +167,8 @@ class InstrumentCatalog:
                         "instrument_type": "EQ",
                     }
                     self.eq_by_symbol[clean_sym] = rec
+                    self.by_tradingsymbol[tsym.upper()] = rec
+                    self.by_tradingsymbol[clean_sym] = rec
                     if token:
                         self.by_token[token] = rec
                     continue
@@ -182,6 +198,8 @@ class InstrumentCatalog:
                 }
                 if token:
                     self.by_token[token] = rec
+                if tsym:
+                    self.by_tradingsymbol[tsym.upper()] = rec
                 if itype == "XX":
                     self.futures_by_name.setdefault(name, []).append(rec)
                 else:
@@ -208,9 +226,16 @@ class InstrumentCatalog:
                 return ts
         if symbol:
             sym = symbol.strip().upper()
+            by_ts = self.by_tradingsymbol.get(sym)
+            if by_ts and float(by_ts.get("tick_size") or 0.0) > 0:
+                return float(by_ts["tick_size"])
             eq_tick = (self.eq_by_symbol.get(sym) or {}).get("tick_size")
             return resolve_nfo_tick_size(sym, instrument_type, 0.0, eq_tick)
         return 0.05
+
+    def get_by_tradingsymbol(self, tradingsymbol: str) -> dict | None:
+        """O(1) lookup of an NSE/NFO contract by exact tradingsymbol."""
+        return self.by_tradingsymbol.get(str(tradingsymbol or "").strip().upper())
 
     def get_current_month_future(self, symbol: str) -> dict | None:
         """Return nearest active current-month Future contract for symbol."""

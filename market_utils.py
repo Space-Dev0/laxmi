@@ -4,6 +4,7 @@ market_utils.py - Shared quote checks, 5-min EMA crossover engine, and order exe
 
 import logging
 import math
+import threading
 import time
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -216,6 +217,119 @@ def fetch_5m_candles(mconnect, exchange: str, token: int, lookback_days: int = 5
     df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
     return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+
+class CandleCache:
+    """
+    Thread-safe 5m candle cache aligned to 5-minute bar boundaries.
+    Prevents redundant historical+intraday REST round-trips on every 5s monitor tick,
+    and optionally folds live WebSocket LTP into the current forming 5m candle.
+    """
+
+    def __init__(self, refresh_seconds: float = 20.0):
+        self.refresh_seconds = max(5.0, float(refresh_seconds))
+        self._lock = threading.RLock()
+        self._entries: dict[tuple[str, int, int], tuple[float, int, pd.DataFrame]] = {}
+
+    @staticmethod
+    def _bar_bucket(now_ts: float) -> int:
+        return int(now_ts // 300)
+
+    def get_5m_candles(
+        self,
+        mconnect,
+        exchange: str,
+        token: int,
+        lookback_days: int = 5,
+        live_ltp: float | None = None,
+        fetch_fn=None,
+    ) -> pd.DataFrame | None:
+        key = (str(exchange).upper(), int(token), int(lookback_days))
+        now_ts = time.time()
+        cur_bucket = self._bar_bucket(now_ts)
+        fn = fetch_fn or fetch_5m_candles
+
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                fetched_at, cached_bucket, df = cached
+                # Keep cache within same 5m bar (with small 2s grace after bar roll) and within refresh TTL
+                bar_elapsed = now_ts - (cur_bucket * 300)
+                same_bar = (cached_bucket == cur_bucket) or (bar_elapsed < 2.5)
+                if same_bar and (now_ts - fetched_at) < self.refresh_seconds:
+                    out = df
+                    if live_ltp and live_ltp > 0 and not out.empty:
+                        out = self._apply_live_ltp(out, float(live_ltp))
+                    return out
+
+        df_new = fn(mconnect, exchange, token, lookback_days=lookback_days) if fetch_fn is None else fn(mconnect, exchange, token)
+        if df_new is not None and not df_new.empty:
+            with self._lock:
+                self._entries[key] = (time.time(), cur_bucket, df_new)
+            if live_ltp and live_ltp > 0:
+                return self._apply_live_ltp(df_new, float(live_ltp))
+        return df_new
+
+    @staticmethod
+    def _apply_live_ltp(df: pd.DataFrame, ltp: float) -> pd.DataFrame:
+        out = df.copy()
+        idx = out.index[-1]
+        out.at[idx, "close"] = ltp
+        if ltp > float(out.at[idx, "high"]):
+            out.at[idx, "high"] = ltp
+        if ltp < float(out.at[idx, "low"]):
+            out.at[idx, "low"] = ltp
+        return out
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def compute_chart_indicators(df: pd.DataFrame | None, slow_ema_period: int = 20) -> dict[str, list]:
+    """
+    Compute exact bot indicator series aligned to candle timestamps (epoch seconds).
+    Returns dict with keys: times, ema_c5, ema_h14, ema_c20, ema_l14, ema_slow, adx14, atr14_pct.
+    """
+    empty = {
+        "times": [],
+        "ema_c5": [],
+        "ema_h14": [],
+        "ema_c20": [],
+        "ema_l14": [],
+        "ema_slow": [],
+        "adx14": [],
+        "atr14_pct": [],
+    }
+    if df is None or df.empty or "dt" not in df.columns:
+        return empty
+
+    work = df.dropna(subset=["dt", "open", "high", "low", "close"]).copy()
+    if work.empty:
+        return empty
+
+    dt_utc = pd.to_datetime(work["dt"], utc=True)
+    work["ts_sec"] = (dt_utc.astype("int64") // 10**9).astype("int64")
+    work = work.drop_duplicates(subset=["ts_sec"]).sort_values("ts_sec").reset_index(drop=True)
+
+    work["ema_c5"] = work["close"].ewm(span=5, adjust=False).mean()
+    work["ema_h14"] = work["high"].ewm(span=14, adjust=False).mean()
+    work["ema_c20"] = work["close"].ewm(span=20, adjust=False).mean()
+    work["ema_l14"] = work["low"].ewm(span=14, adjust=False).mean()
+    sp = max(2, int(slow_ema_period))
+    work["ema_slow"] = work["close"].ewm(span=sp, adjust=False).mean()
+    work = compute_wilder_adx_atr(work, period=14, slope_bars=3)
+
+    return {
+        "times": [int(v) for v in work["ts_sec"].tolist()],
+        "ema_c5": [round(float(v), 2) for v in work["ema_c5"].tolist()],
+        "ema_h14": [round(float(v), 2) for v in work["ema_h14"].tolist()],
+        "ema_c20": [round(float(v), 2) for v in work["ema_c20"].tolist()],
+        "ema_l14": [round(float(v), 2) for v in work["ema_l14"].tolist()],
+        "ema_slow": [round(float(v), 2) for v in work["ema_slow"].tolist()],
+        "adx14": [round(float(v), 2) for v in work["adx14"].tolist()],
+        "atr14_pct": [round(float(v), 4) for v in work["atr14_pct"].tolist()],
+    }
 
 
 def compute_wilder_adx_atr(
@@ -511,8 +625,8 @@ def verify_order_fill(
     if not order_id or not hasattr(mconnect, "get_order_book"):
         return True, float(fallback_price), "Assumed filled (no order_book)"
 
-    for _ in range(3):
-        time.sleep(0.35)
+    for delay in (0.15, 0.30, 0.50):
+        time.sleep(delay)
         try:
             resp = mconnect.get_order_book()
             js = resp.json() if hasattr(resp, "json") else resp

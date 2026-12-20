@@ -5,14 +5,20 @@ laxmi_strategy_engine.py - Unified execution & monitoring engine for Strategies 
 import json
 import logging
 import os
+import queue
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+import yaml
 
 from chartink_client import get_chartink_client, parse_pct_change, sort_candidates_by_pct_change
 from instrument_utils import InstrumentCatalog
 from market_utils import (
+    CandleCache,
     evaluate_30m_base_breakout,
     evaluate_ema_crossover,
     evaluate_ema_regime,
@@ -24,10 +30,22 @@ from market_utils import (
     validate_quote_guard,
 )
 
+_ORIG_FETCH_5M_CANDLES = fetch_5m_candles
+
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 LIVE_STATE_FILE = ".cache/laxmi_live_state.json"
 PAPER_STATE_FILE = ".cache/laxmi_paper_state.json"
+
+
+def _root_symbol(tsym: str) -> str:
+    s = str(tsym or "").strip().upper()
+    if s in ("NIFTY", "NIFTY50", "NIFTY 50"):
+        return "NIFTY"
+    if s in ("BANKNIFTY", "NIFTY BANK"):
+        return "BANKNIFTY"
+    m = re.match(r"^([A-Z0-9&-]+?)\d{2}[A-Z]{3}(?:FUT|\d+(?:\.\d+)?(?:CE|PE))$", s)
+    return m.group(1) if m else s
 
 
 class LaxmiStrategyManager:
@@ -43,6 +61,8 @@ class LaxmiStrategyManager:
         ticker=None,
         instrument_csv: str = "instrument_master.csv",
         state_file: str | None = None,
+        now_fn=None,
+        time_fn=None,
     ):
         self.mconnect = mconnect
         self.config = config or {}
@@ -52,6 +72,8 @@ class LaxmiStrategyManager:
         self.s3_cfg = self.config.get("strategy_3_hedge_position", {})
         self.s4_cfg = self.config.get("strategy_4_afternoon_ratio", {})
         self.ticker = ticker
+        self._now_fn = now_fn or (lambda: datetime.now(tz=IST))
+        self._time_fn = time_fn or time.time
 
         self.catalog = InstrumentCatalog(instrument_csv)
         self.chartink = get_chartink_client(self.config)
@@ -95,6 +117,11 @@ class LaxmiStrategyManager:
         self.s4_nifty_regime: dict = {}
         self.closed_trades_log: list[dict] = []
         self.recent_orders_log: list[dict] = []
+        self.trade_markers_log: list[dict] = []
+        self.events_log: list[dict] = []
+        self._event_seq: int = 0
+        self._event_subscribers: set[queue.Queue] = set()
+        self._last_tick_emit_ts: dict[int, float] = {}
         self.last_candle_ts: dict[str, str] = {}   # Prevents duplicate actions on same 5m bar
         self.daily_realized_pnl: float = 0.0
         self.daily_losses_count: int = 0
@@ -102,7 +129,22 @@ class LaxmiStrategyManager:
         self.peak_capital_deployed: float = 0.0
         self.last_scan_ts: float = 0.0
         self.eod_done_today: bool = False
+        self.active_ist_date: str = self._now_fn().strftime("%Y-%m-%d")
+        self.broker_auth_state: str = (
+            "OFFLINE_PAPER"
+            if getattr(mconnect, "is_offline_stub", False)
+            else ("AWAITING_OTP" if getattr(mconnect, "awaiting_otp", False) else "CONNECTED")
+        )
+        self.broker_auth_error: str | None = None
+        self.config_local_path: str | None = self.config.get("_config_local_path")
 
+        self._candle_cache = CandleCache(
+            refresh_seconds=float(self.defaults.get("candle_cache_seconds", 20.0))
+        )
+        self._quote_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="LaxmiQuotes")
+        self._scan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LaxmiS1Scan")
+        self._scan_in_flight: bool = False
+        self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._load_state()
 
@@ -149,7 +191,7 @@ class LaxmiStrategyManager:
         try:
             os.makedirs(os.path.dirname(self.state_file) or ".", exist_ok=True)
             payload = {
-                "date": datetime.now(tz=IST).strftime("%Y-%m-%d"),
+                "date": self._now_fn().strftime("%Y-%m-%d"),
                 "mode": "PAPER" if self.paper_trading else "LIVE",
                 "daily_realized_pnl": round(self.daily_realized_pnl, 2),
                 "daily_losses_count": int(self.daily_losses_count),
@@ -162,9 +204,14 @@ class LaxmiStrategyManager:
                 "s4_used_buckets": self.s4_used_buckets,
                 "s4_reentry_watch": self.s4_reentry_watch,
                 "positions": self.positions,
+                "trade_markers_log": self.trade_markers_log[:500],
+                "events_log": self.events_log[:500],
+                "event_seq": int(self._event_seq),
             }
-            with open(self.state_file, "w", encoding="utf-8") as f:
+            tmp_path = f"{self.state_file}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
+            os.replace(tmp_path, self.state_file)
         except Exception as e:
             log.warning(f"Failed saving state: {e}")
 
@@ -174,7 +221,7 @@ class LaxmiStrategyManager:
         try:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            today_str = datetime.now(tz=IST).strftime("%Y-%m-%d")
+            today_str = self._now_fn().strftime("%Y-%m-%d")
             expected_mode = "PAPER" if self.paper_trading else "LIVE"
             saved_mode = data.get("mode", expected_mode)
             if data.get("date") == today_str and saved_mode == expected_mode:
@@ -192,6 +239,9 @@ class LaxmiStrategyManager:
                 self.s4_used_buckets = {str(k): list(v) for k, v in (data.get("s4_used_buckets") or {}).items()}
                 self.s4_reentry_watch = data.get("s4_reentry_watch", {})
                 self.positions = data.get("positions", {})
+                self.trade_markers_log = list(data.get("trade_markers_log", []))[:500]
+                self.events_log = list(data.get("events_log", []))[:500]
+                self._event_seq = int(data.get("event_seq", len(self.events_log)))
                 if self.positions:
                     log.info(f"Restored {len(self.positions)} {expected_mode} position(s) from {self.state_file}.")
         except Exception as e:
@@ -232,6 +282,99 @@ class LaxmiStrategyManager:
             "S4": self.s4_cfg,
         }.get(str(strat).upper(), {})
 
+    # ------------------------------------------------------------------
+    # Event Bus & Trade Markers (for Low-Latency SSE & Notifications)
+    # ------------------------------------------------------------------
+
+    def subscribe_events(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=256)
+        with self.lock:
+            self._event_subscribers.add(q)
+        return q
+
+    def unsubscribe_events(self, q: queue.Queue) -> None:
+        with self.lock:
+            self._event_subscribers.discard(q)
+
+    def _push_sse_payload(self, event_type: str, payload: dict, persist: bool = False) -> dict:
+        with self.lock:
+            if persist:
+                self._event_seq += 1
+                ev_id = self._event_seq
+            else:
+                ev_id = None
+            envelope = {
+                "type": event_type,
+                "id": ev_id,
+                "ts_ms": int(self._time_fn() * 1000),
+                "ts_iso": self._now_fn().isoformat(),
+                **payload,
+            }
+            if persist:
+                self.events_log.insert(0, envelope)
+                self.events_log = self.events_log[:500]
+            subs = list(self._event_subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(envelope)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(envelope)
+                except Exception:
+                    pass
+        return envelope
+
+    def get_events_since(self, since_id: int = 0) -> list[dict]:
+        with self.lock:
+            matched = [e for e in self.events_log if int(e.get("id") or 0) > int(since_id)]
+        matched.sort(key=lambda e: int(e.get("id") or 0))
+        return matched
+
+    def get_trade_markers(self, symbol: str | None = None) -> list[dict]:
+        sym_up = _root_symbol(symbol) if symbol else None
+        with self.lock:
+            rows = list(self.trade_markers_log)
+        if sym_up:
+            rows = [m for m in rows if _root_symbol(m.get("symbol", "")) == sym_up]
+        rows.sort(key=lambda m: int(m.get("time") or 0))
+        return rows
+
+    def _record_trade_marker(
+        self,
+        tradingsymbol: str,
+        side: str,
+        qty: int,
+        price: float,
+        tag: str,
+        order_id: str = "",
+        realized_pnl: float | None = None,
+    ) -> None:
+        sym = _root_symbol(tradingsymbol)
+        tag_u = str(tag or "").upper()
+        strategy = (
+            "S1" if tag_u.startswith("S1")
+            else ("S2" if tag_u.startswith("S2") else ("S3" if tag_u.startswith("S3") else ("S4" if tag_u.startswith("S4") else "BOT")))
+        )
+        marker = {
+            "id": str(order_id or f"mk-{int(self._time_fn() * 1000)}"),
+            "time": int(self._time_fn()),
+            "ts_iso": self._now_fn().isoformat(),
+            "symbol": sym,
+            "tradingsymbol": tradingsymbol,
+            "side": side.upper(),
+            "quantity": int(qty),
+            "price": round(float(price), 2),
+            "strategy": strategy,
+            "reason": tag,
+            "realizedPnl": round(float(realized_pnl), 2) if realized_pnl is not None else None,
+            "mode": "PAPER" if self.paper_trading else "LIVE",
+        }
+        with self.lock:
+            self.trade_markers_log.insert(0, marker)
+            self.trade_markers_log = self.trade_markers_log[:500]
+        self._push_sse_payload("trade.executed", {"trade": marker}, persist=True)
+
     def _can_open_new_trade(self) -> tuple[bool, str]:
         """Universal pre-entry risk gate (capital loss shutdown & daily max losses cap)."""
         if self.shutdown_triggered:
@@ -271,10 +414,51 @@ class LaxmiStrategyManager:
         token = tick.get("instrument_token")
         if not token:
             return
+        tok_int = int(token)
+        now_ts = time.time()
         enriched = dict(tick)
-        enriched["received_at"] = time.time()
+        enriched["received_at"] = now_ts
+        should_emit = False
         with self.lock:
-            self.ticks_by_token[int(token)] = enriched
+            self.ticks_by_token[tok_int] = enriched
+            if self._event_subscribers:
+                last_emit = self._last_tick_emit_ts.get(tok_int, 0.0)
+                if (now_ts - last_emit) >= 0.25:
+                    self._last_tick_emit_ts[tok_int] = now_ts
+                    should_emit = True
+        if should_emit:
+            c = self.catalog.by_token.get(tok_int)
+            if c:
+                sym = c.get("tradingsymbol") or c.get("symbol") or ""
+                ltp = float(enriched.get("last_price") or 0.0)
+                if sym and ltp > 0:
+                    depth = enriched.get("depth") if isinstance(enriched.get("depth"), dict) else {}
+                    buys = depth.get("buy") or []
+                    asks = depth.get("ask") or []
+                    tick_sz = float(c.get("tick_size") or 0.05)
+                    bid = float(buys[0].get("price") or 0) if buys and float(buys[0].get("price") or 0) > 0 else ltp
+                    ask = float(asks[0].get("price") or 0) if asks and float(asks[0].get("price") or 0) > 0 else round(ltp + tick_sz, 2)
+                    self._push_sse_payload(
+                        "tick",
+                        {"symbol": sym.upper(), "bid": round(bid, 2), "ask": round(ask, 2), "timestamp": int(now_ts * 1000)},
+                        persist=False,
+                    )
+
+    def _fetch_5m_candles(self, exchange: str, token: int, lookback_days: int = 5):
+        """Fetch 5m candles using bar-aligned CandleCache for live MConnect sessions."""
+        if fetch_5m_candles is _ORIG_FETCH_5M_CANDLES and hasattr(self.mconnect, "request_session"):
+            with self.lock:
+                tick = self.ticks_by_token.get(int(token))
+            ws_ltp = float(tick["last_price"]) if tick and float(tick.get("last_price") or 0) > 0 else None
+            return self._candle_cache.get_5m_candles(
+                self.mconnect,
+                exchange,
+                int(token),
+                lookback_days=lookback_days,
+                live_ltp=ws_ltp,
+                fetch_fn=fetch_5m_candles,
+            )
+        return fetch_5m_candles(self.mconnect, exchange, int(token))
 
     def _get_live_quote(self, exchange: str, tradingsymbol: str, token: int) -> tuple[dict | None, str]:
         with self.lock:
@@ -317,6 +501,7 @@ class LaxmiStrategyManager:
         side: str,
         qty: int,
         tag: str,
+        emit_marker: bool = True,
     ) -> tuple[bool, float, str]:
         exch = contract["exchange"]
         tsym = contract["tradingsymbol"]
@@ -333,8 +518,6 @@ class LaxmiStrategyManager:
         attempts = [(self.order_price_type, 0.005)]
         if str(self.order_price_type).upper() == "BEST_BID":
             attempts.append(("MARKETABLE_IOC", mkt_buf))
-
-        import re
 
         def _submit(t_step: float, pmode: str, buf_pct: float):
             px = extract_execution_price(
@@ -373,9 +556,9 @@ class LaxmiStrategyManager:
             last_msg = msg
             if ok:
                 with self.lock:
-                    now_iso = datetime.now(tz=IST).isoformat()
+                    now_iso = self._now_fn().isoformat()
                     self.recent_orders_log.insert(0, {
-                        "id": str(oid or f"ord-{int(time.time() * 1000)}"),
+                        "id": str(oid or f"ord-{int(self._time_fn() * 1000)}"),
                         "symbolName": tsym,
                         "side": side,
                         "type": self.order_type,
@@ -389,6 +572,8 @@ class LaxmiStrategyManager:
                         "updatedAt": now_iso,
                     })
                     self.recent_orders_log = self.recent_orders_log[:100]
+                if emit_marker:
+                    self._record_trade_marker(tsym, side, int(qty), float(fill_px), tag, order_id=str(oid or ""))
                 self._subscribe_tokens([token])
                 return True, fill_px, msg
             if "IOC unfilled" not in msg:
@@ -406,17 +591,18 @@ class LaxmiStrategyManager:
             "instrument_token": leg["token"],
             "tick_size": leg.get("tick_size", 0.05),
         }
-        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(close_qty), tag)
+        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(close_qty), tag, emit_marker=False)
         if not ok:
             return False, 0.0, 0.0, msg
         if leg["side"] == "BUY":
             pnl = (exit_px - leg["entry_price"]) * int(close_qty)
         else:
             pnl = (leg["entry_price"] - exit_px) * int(close_qty)
+        self._record_trade_marker(leg["tradingsymbol"], close_side, int(close_qty), float(exit_px), tag, realized_pnl=pnl)
         with self.lock:
-            now_iso = datetime.now(tz=IST).isoformat()
+            now_iso = self._now_fn().isoformat()
             self.closed_trades_log.insert(0, {
-                "id": f"closed-{int(time.time() * 1000)}-{len(self.closed_trades_log)}",
+                "id": f"closed-{int(self._time_fn() * 1000)}-{len(self.closed_trades_log)}",
                 "symbolName": leg["tradingsymbol"],
                 "side": "LONG" if leg["side"] == "BUY" else "SHORT",
                 "quantity": int(close_qty),
@@ -439,17 +625,18 @@ class LaxmiStrategyManager:
             "instrument_token": leg["token"],
             "tick_size": leg.get("tick_size", 0.05),
         }
-        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(leg["qty"]), tag)
+        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(leg["qty"]), tag, emit_marker=False)
         if not ok:
             return False, 0.0, 0.0, msg
         if leg["side"] == "BUY":
             pnl = (exit_px - leg["entry_price"]) * int(leg["qty"])
         else:
             pnl = (leg["entry_price"] - exit_px) * int(leg["qty"])
+        self._record_trade_marker(leg["tradingsymbol"], close_side, int(leg["qty"]), float(exit_px), tag, realized_pnl=pnl)
         with self.lock:
-            now_iso = datetime.now(tz=IST).isoformat()
+            now_iso = self._now_fn().isoformat()
             self.closed_trades_log.insert(0, {
-                "id": f"closed-{int(time.time() * 1000)}-{len(self.closed_trades_log)}",
+                "id": f"closed-{int(self._time_fn() * 1000)}-{len(self.closed_trades_log)}",
                 "symbolName": leg["tradingsymbol"],
                 "side": "LONG" if leg["side"] == "BUY" else "SHORT",
                 "quantity": int(leg["qty"]),
@@ -464,22 +651,87 @@ class LaxmiStrategyManager:
         log.info(f"Closed {leg['tradingsymbol']} ({reason}): P&L = Rs.{pnl:+,.2f}")
         return True, exit_px, round(pnl, 2), msg
 
+    def _refresh_all_positions_mtm(self) -> dict[str, tuple[float, float]]:
+        """
+        Lock-free quote fetch for all active position legs (parallelized for REST fallbacks),
+        then update leg last_ltp and compute (unrealized_pnl, capital_deployed) under brief lock.
+        """
+        with self.lock:
+            leg_refs: list[tuple[str, str, str, str, int]] = []
+            for pid, pos in self.positions.items():
+                for key in ("main_leg", "hedge_leg", "future_leg"):
+                    leg = pos.get(key)
+                    if leg:
+                        leg_refs.append((pid, key, leg["exchange"], leg["tradingsymbol"], int(leg["token"])))
+
+        if not leg_refs:
+            return {}
+
+        fetched: dict[tuple[str, str], float] = {}
+        if len(leg_refs) == 1:
+            pid, key, exch, tsym, tok = leg_refs[0]
+            tick, _ = self._get_live_quote(exch, tsym, tok)
+            if tick and float(tick.get("last_price") or 0) > 0:
+                fetched[(pid, key)] = float(tick["last_price"])
+        else:
+            futures = {
+                self._quote_executor.submit(self._get_live_quote, exch, tsym, tok): (pid, key)
+                for pid, key, exch, tsym, tok in leg_refs
+            }
+            for fut_res, (pid, key) in futures.items():
+                try:
+                    tick, _ = fut_res.result(timeout=10.0)
+                    if tick and float(tick.get("last_price") or 0) > 0:
+                        fetched[(pid, key)] = float(tick["last_price"])
+                except Exception:
+                    pass
+
+        mtms: dict[str, tuple[float, float]] = {}
+        with self.lock:
+            for pid, pos in self.positions.items():
+                unreal = 0.0
+                for key in ("main_leg", "hedge_leg", "future_leg"):
+                    leg = pos.get(key)
+                    if not leg:
+                        continue
+                    ltp = fetched.get((pid, key), float(leg.get("last_ltp") or leg["entry_price"]))
+                    leg["last_ltp"] = ltp
+                    qty = int(leg["qty"])
+                    if leg["side"] == "BUY":
+                        unreal += (ltp - float(leg["entry_price"])) * qty
+                    else:
+                        unreal += (float(leg["entry_price"]) - ltp) * qty
+                cap = float(pos.get("capital_deployed") or 1.0)
+                mtms[pid] = (round(unreal, 2), cap)
+        return mtms
+
     def _compute_position_mtm(self, pos: dict) -> tuple[float, float]:
-        """Return (unrealized_pnl, current_capital_basis)."""
+        """Return (unrealized_pnl, current_capital_basis) without holding self.lock across REST I/O."""
+        leg_refs = []
+        with self.lock:
+            for key in ("main_leg", "hedge_leg", "future_leg"):
+                leg = pos.get(key)
+                if leg:
+                    leg_refs.append((key, leg["exchange"], leg["tradingsymbol"], int(leg["token"])))
+        fetched: dict[str, float] = {}
+        for key, exch, tsym, tok in leg_refs:
+            tick, _ = self._get_live_quote(exch, tsym, tok)
+            if tick and float(tick.get("last_price") or 0) > 0:
+                fetched[key] = float(tick["last_price"])
         unreal = 0.0
-        for key in ("main_leg", "hedge_leg", "future_leg"):
-            leg = pos.get(key)
-            if not leg:
-                continue
-            tick, _ = self._get_live_quote(leg["exchange"], leg["tradingsymbol"], int(leg["token"]))
-            ltp = float(tick["last_price"]) if tick else float(leg["entry_price"])
-            leg["last_ltp"] = ltp
-            qty = int(leg["qty"])
-            if leg["side"] == "BUY":
-                unreal += (ltp - float(leg["entry_price"])) * qty
-            else:
-                unreal += (float(leg["entry_price"]) - ltp) * qty
-        cap = float(pos.get("capital_deployed") or 1.0)
+        with self.lock:
+            for key in ("main_leg", "hedge_leg", "future_leg"):
+                leg = pos.get(key)
+                if not leg:
+                    continue
+                ltp = fetched.get(key, float(leg.get("last_ltp") or leg["entry_price"]))
+                leg["last_ltp"] = ltp
+                qty = int(leg["qty"])
+                if leg["side"] == "BUY":
+                    unreal += (ltp - float(leg["entry_price"])) * qty
+                else:
+                    unreal += (float(leg["entry_price"]) - ltp) * qty
+            cap = float(pos.get("capital_deployed") or 1.0)
         return round(unreal, 2), cap
 
     # ------------------------------------------------------------------
@@ -500,7 +752,7 @@ class LaxmiStrategyManager:
         if not fut:
             return None, f"No active {sym_up} future contract for 5m EMA regime check."
 
-        df = fetch_5m_candles(self.mconnect, "NFO", int(fut["instrument_token"]))
+        df = self._fetch_5m_candles("NFO", int(fut["instrument_token"]))
         direction, ema_f, ema_s, bar_ts = evaluate_ema_regime(
             df, fast_period=fast_p, slow_period=slow_p, bearish_buffer_pct=bear_buf
         )
@@ -589,7 +841,7 @@ class LaxmiStrategyManager:
             return True, base_lots, "fixed", None
 
         slope_bars = max(1, int(self.s1_cfg.get("adx_slope_bars", 3)))
-        stock_df = fetch_5m_candles(self.mconnect, "NFO", int(fut["instrument_token"]))
+        stock_df = self._fetch_5m_candles("NFO", int(fut["instrument_token"]))
         metrics = extract_latest_adx_atr(stock_df, period=14, slope_bars=slope_bars)
         if metrics is None:
             return True, base_lots, "candles_unavailable", None
@@ -757,7 +1009,7 @@ class LaxmiStrategyManager:
             return False, msg
 
         cap_deployed = round(entry_px * qty, 2)
-        hm = datetime.now(tz=IST).strftime("%H:%M")
+        hm = self._now_fn().strftime("%H:%M")
         with self.lock:
             self.positions[f"S1:{sym}"] = {
                 "id": f"S1:{sym}",
@@ -773,7 +1025,7 @@ class LaxmiStrategyManager:
                 "reentries_done": reentries_done,
                 "capital_deployed": cap_deployed,
                 "realized_pnl": 0.0,
-                "entry_ts": time.time(),
+                "entry_ts": self._time_fn(),
                 "entry_time": hm,
                 "entry_adx_atr": adx_metrics,
                 "adx_sizing_note": adx_note,
@@ -811,7 +1063,7 @@ class LaxmiStrategyManager:
         if self.paused and not force:
             return False, "Bot is paused."
 
-        now = datetime.now(tz=IST)
+        now = self._now_fn()
         hm = now.strftime("%H:%M")
         start_hm = str(self.s1_cfg.get("fresh_entry_start_time", "09:30"))
         fallback_cutoff = str(self.s1_cfg.get("fresh_entry_cutoff_time", "11:30"))
@@ -992,7 +1244,7 @@ class LaxmiStrategyManager:
             return False, msg
 
         cap_deployed = round(entry_px * qty, 2)
-        now_hm = datetime.now(tz=IST).strftime("%H:%M")
+        now_hm = self._now_fn().strftime("%H:%M")
         with self.lock:
             self.positions[pos_id] = {
                 "id": pos_id,
@@ -1003,7 +1255,7 @@ class LaxmiStrategyManager:
                 "lots": lots_val,
                 "capital_deployed": cap_deployed,
                 "realized_pnl": 0.0,
-                "entry_ts": time.time(),
+                "entry_ts": self._time_fn(),
                 "entry_time": now_hm,
                 "main_leg": {
                     "exchange": "NFO",
@@ -1084,7 +1336,7 @@ class LaxmiStrategyManager:
             return False, f"Leg 2 Future failed ({msg2}); rolled back Leg 1 hedge."
 
         hedge_cap = round(hedge_px * hedge_qty, 2)
-        now_hm = datetime.now(tz=IST).strftime("%H:%M")
+        now_hm = self._now_fn().strftime("%H:%M")
         with self.lock:
             self.positions[pos_id] = {
                 "id": pos_id,
@@ -1095,7 +1347,7 @@ class LaxmiStrategyManager:
                 "lots": lots_val,
                 "capital_deployed": hedge_cap,
                 "realized_pnl": 0.0,
-                "entry_ts": time.time(),
+                "entry_ts": self._time_fn(),
                 "entry_time": now_hm,
                 "hedge_leg": {
                     "exchange": "NFO",
@@ -1213,16 +1465,46 @@ class LaxmiStrategyManager:
     # Background Monitor Step (Crossovers, Targets, Hedges, Hold, EOD)
     # ------------------------------------------------------------------
 
+    def _rollover_ist_day_if_needed(self, now: datetime) -> None:
+        """Reset daily counters and EOD/entry gates when a new IST trading day begins."""
+        today_str = now.strftime("%Y-%m-%d")
+        with self.lock:
+            if today_str == self.active_ist_date:
+                return
+            log.info(f"[DAY ROLLOVER] {self.active_ist_date} -> {today_str}: resetting daily P&L, loss cap, and EOD flags.")
+            self.active_ist_date = today_str
+            self.daily_realized_pnl = 0.0
+            self.daily_losses_count = 0
+            self.daily_loss_cap_reached = False
+            self.shutdown_triggered = False
+            self.eod_done_today = False
+            self.s1_entered_today.clear()
+            self.s1_reentry_watch.clear()
+            self.last_candle_ts.clear()
+            self.last_scan_ts = 0.0
+            self.peak_capital_deployed = sum(float(p.get("capital_deployed") or 0.0) for p in self.positions.values())
+            self._save_state()
+
+    def notify_auth_required(self, reason: str = "mStock session expired; OTP required") -> None:
+        with self.lock:
+            self.broker_auth_state = "AWAITING_OTP"
+            self.broker_auth_error = reason
+        self._push_sse_payload("auth.required", {"reason": reason}, persist=True)
+
     def evaluate_once(self) -> None:
-        now = datetime.now(tz=IST)
+        now = self._now_fn()
+        self._rollover_ist_day_if_needed(now)
         hm = now.strftime("%H:%M")
+
+        # Refresh all open position MTM quotes OUTSIDE self.lock (parallelized for REST fallback)
+        mtms = self._refresh_all_positions_mtm()
 
         # Global capital loss shutdown guard (uses configured total_capital_limit when set so sequential S1+S4 rollover doesn't inflate limit)
         tot_limit = float(self.defaults.get("total_capital_limit") or 0.0)
         loss_cap_base = tot_limit if tot_limit > 0 else self.peak_capital_deployed
         if self.shutdown_on_loss and self.peak_capital_deployed > 0 and loss_cap_base > 0 and not self.shutdown_triggered:
             with self.lock:
-                unreal_sum = sum(self._compute_position_mtm(p)[0] for p in self.positions.values())
+                unreal_sum = sum(u for u, _ in mtms.values())
                 net_day = self.daily_realized_pnl + unreal_sum
                 loss_limit = -(loss_cap_base * (self.max_capital_loss_pct / 100.0))
             if net_day <= loss_limit:
@@ -1254,10 +1536,14 @@ class LaxmiStrategyManager:
                 self.exit_position("ALL", reason=f"EOD_{self.eod_time}")
             return
 
-        # Periodic Strategy 1 & Strategy 4 Scanners
-        if (time.time() - self.last_scan_ts) >= self.scan_refresh_sec:
-            self.last_scan_ts = time.time()
-            self.run_strategy_1_scan(force=False)
+        # Periodic Strategy 1 & Strategy 4 Scanners (non-blocking S1 scan when background monitor is active)
+        now_t = self._time_fn()
+        if (now_t - self.last_scan_ts) >= self.scan_refresh_sec:
+            self.last_scan_ts = now_t
+            if self.running:
+                self._trigger_async_s1_scan()
+            else:
+                self.run_strategy_1_scan(force=False)
             self.run_strategy_4_scan(force=False)
 
         with self.lock:
@@ -1270,7 +1556,7 @@ class LaxmiStrategyManager:
                 continue
 
             strat = pos["strategy"]
-            unreal, cap = self._compute_position_mtm(pos)
+            unreal, cap = mtms.get(pos_id) or self._compute_position_mtm(pos)
             net_pos_pnl = float(pos.get("realized_pnl", 0.0)) + unreal
             net_pct = (net_pos_pnl / cap) * 100.0 if cap > 0 else 0.0
 
@@ -1293,6 +1579,23 @@ class LaxmiStrategyManager:
 
         if self.s1_cfg.get("enabled", True) and not self.paused and not self.shutdown_triggered:
             self._check_strategy_1_reentries(hm)
+
+    def _trigger_async_s1_scan(self) -> None:
+        with self.lock:
+            if self._scan_in_flight:
+                return
+            self._scan_in_flight = True
+
+        def _worker():
+            try:
+                self.run_strategy_1_scan(force=False)
+            except Exception as exc:
+                log.warning(f"Async S1 scan error: {exc}")
+            finally:
+                with self.lock:
+                    self._scan_in_flight = False
+
+        self._scan_executor.submit(_worker)
 
     def _s1_rotation_flags(self) -> tuple[bool, bool]:
         """Return (reentry_on_crossover, exit_on_first_rotation) flags for Strategy 1."""
@@ -1345,10 +1648,10 @@ class LaxmiStrategyManager:
                     break
                 if f"S1:{sym}" in self.positions:
                     continue
-            if (time.time() - float(w.get("exit_ts", 0.0))) < cooldown_sec:
+            if (self._time_fn() - float(w.get("exit_ts", 0.0))) < cooldown_sec:
                 continue
 
-            df = fetch_5m_candles(self.mconnect, "NFO", int(w["fut_token"]))
+            df = self._fetch_5m_candles("NFO", int(w["fut_token"]))
             cross_dir, cross_rsn, bar_ts = evaluate_ema_crossover(df)
             if cross_dir != want_cross or bar_ts == w.get("exit_bar_ts"):
                 continue
@@ -1515,7 +1818,7 @@ class LaxmiStrategyManager:
             return False
         if int(pos.get("multi_lot_stage", 0)) > 0:
             return False
-        mins_held = (time.time() - float(pos.get("entry_ts", time.time()))) / 60.0
+        mins_held = (self._time_fn() - float(pos.get("entry_ts", self._time_fn()))) / 60.0
         if mins_held >= self.max_hold_minutes and net_pct < self.min_hold_profit_pct:
             pct_lbl = int(round(self.min_hold_profit_pct))
             self.exit_position(
@@ -1605,11 +1908,11 @@ class LaxmiStrategyManager:
 
         reentry_mode, exit_first_mode = self._s1_rotation_flags()
         if (reentry_mode or exit_first_mode) and not self.paused:
-            df = fetch_5m_candles(self.mconnect, "NFO", int(pos["fut_token"]))
+            df = self._fetch_5m_candles("NFO", int(pos["fut_token"]))
             exit_mode_cfg = str(self.s1_cfg.get("exit_trigger_mode") or "FIRST_MET").strip().upper()
             if exit_mode_cfg == "DYNAMIC_PHASE":
                 phase_mins = float(self.s1_cfg.get("exit_tighten_after_minutes", self.max_hold_minutes))
-                mins_held = (time.time() - float(pos.get("entry_ts", time.time()))) / 60.0
+                mins_held = (self._time_fn() - float(pos.get("entry_ts", self._time_fn()))) / 60.0
                 if mins_held < phase_mins or net_pct <= 0.0:
                     exit_confirm = "L14_ONLY" if main_opt == "CE" else "H14_ONLY"
                 else:
@@ -1632,7 +1935,7 @@ class LaxmiStrategyManager:
                                 "opt_type": main_opt,
                                 "fut_token": int(pos["fut_token"]),
                                 "fut_symbol": pos["fut_symbol"],
-                                "exit_ts": time.time(),
+                                "exit_ts": self._time_fn(),
                                 "exit_bar_ts": bar_ts,
                                 "reentries_done": re_done,
                             }
@@ -1646,7 +1949,7 @@ class LaxmiStrategyManager:
         if self._check_max_hold_exit(pos, net_pct):
             return
         pos_id = pos["id"]
-        df = fetch_5m_candles(self.mconnect, "NFO", int(pos["fut_token"]))
+        df = self._fetch_5m_candles("NFO", int(pos["fut_token"]))
         cross_dir, cross_rsn, bar_ts = evaluate_ema_crossover(df)
         if not cross_dir or self.last_candle_ts.get(pos_id) == bar_ts:
             return
@@ -1701,7 +2004,7 @@ class LaxmiStrategyManager:
         if self._check_max_hold_exit(pos, net_pct):
             return
         pos_id = pos["id"]
-        df = fetch_5m_candles(self.mconnect, "NFO", int(pos["fut_token"]))
+        df = self._fetch_5m_candles("NFO", int(pos["fut_token"]))
         cross_dir, cross_rsn, bar_ts = evaluate_ema_crossover(df)
         if not cross_dir or self.last_candle_ts.get(pos_id) == bar_ts:
             return
@@ -2029,7 +2332,7 @@ class LaxmiStrategyManager:
         target_pts = float(self.s4_cfg.get("target_option_points", 0.0))
         early_mins = float(self.s4_cfg.get("early_target_window_minutes", 30.0))
         early_only = bool(self.s4_cfg.get("early_target_window_only", True))
-        mins_held = (time.time() - float(pos.get("entry_ts", time.time()))) / 60.0
+        mins_held = (self._time_fn() - float(pos.get("entry_ts", self._time_fn()))) / 60.0
 
         main_leg = pos.get("main_leg") or {}
         entry_px = float(main_leg.get("entry_price") or 0.0)
@@ -2135,33 +2438,212 @@ class LaxmiStrategyManager:
         state_word = "ENABLED" if enabled else "DISABLED"
         return True, f"{', '.join(changed)} {state_word}. Active: {self.get_strategy_states()}"
 
+    def attach_broker_session(self, mconnect, ticker=None, instrument_csv: str | None = None) -> None:
+        """Upgrade from AWAITING_OTP / offline mode to a live authenticated mStock session."""
+        with self.lock:
+            self.mconnect = mconnect
+            if instrument_csv:
+                self.catalog = InstrumentCatalog(instrument_csv)
+            self._candle_cache.clear()
+            self.broker_auth_state = "CONNECTED"
+            self.broker_auth_error = None
+        if ticker is not None:
+            self.set_ticker(ticker)
+        self._push_sse_payload("health.updated", {"broker_auth_state": self.broker_auth_state}, persist=False)
+
+    def get_editable_config(self) -> dict:
+        """Return non-secret strategy parameters editable via API / Android app."""
+        with self.lock:
+            return {
+                "defaults": {
+                    "paper_trading": bool(self.paper_trading),
+                    "max_losses_per_day": int(self.max_losses_per_day),
+                    "max_capital_loss_pct": float(self.max_capital_loss_pct),
+                    "max_hold_minutes": float(self.max_hold_minutes),
+                    "min_hold_continue_profit_pct": float(self.min_hold_profit_pct),
+                    "scan_refresh_seconds": float(self.scan_refresh_sec),
+                    "multi_order_gap_seconds": float(self.multi_order_gap),
+                    "max_ask_bid_diff_pct": float(self.max_spread_pct),
+                    "max_ltp_age_seconds": float(self.max_ltp_age),
+                },
+                "strategy_1_auto_call": {
+                    "enabled": bool(self.s1_cfg.get("enabled", True)),
+                    "look_top_n": int(self.s1_cfg.get("look_top_n", 3)),
+                    "max_open_positions": int(self.s1_cfg.get("max_open_positions", 3)),
+                    "lots_per_position": int(self.s1_cfg.get("lots_per_position", 3)),
+                    "max_capital_per_lot": float(self.s1_cfg.get("max_capital_per_lot", 25000.0)),
+                    "fresh_entry_start_time": str(self.s1_cfg.get("fresh_entry_start_time", "09:45")),
+                    "ce_fresh_entry_cutoff_time": str(self.s1_cfg.get("ce_fresh_entry_cutoff_time", "12:00")),
+                    "pe_fresh_entry_cutoff_time": str(self.s1_cfg.get("pe_fresh_entry_cutoff_time", "10:30")),
+                    "require_rising_adx": bool(self.s1_cfg.get("require_rising_adx", True)),
+                    "max_entry_adx": float(self.s1_cfg.get("max_entry_adx", 40.0)),
+                    "min_entry_atr_pct": float(self.s1_cfg.get("min_entry_atr_pct", 0.25)),
+                    "adx_lot_scaling": bool(self.s1_cfg.get("adx_lot_scaling", True)),
+                    "adx_lot_min_lots": int(self.s1_cfg.get("adx_lot_min_lots", 2)),
+                    "adx_lot_max_lots": int(self.s1_cfg.get("adx_lot_max_lots", 4)),
+                    "hedge_enabled": bool(self.s1_cfg.get("hedge_enabled", True)),
+                    "hedge_trigger_drop_pct": float(self.s1_cfg.get("hedge_trigger_drop_pct", 10.0)),
+                    "profit_target_pct": float(self.s1_cfg.get("profit_target_pct", 60.0)),
+                    "exit_trigger_mode": str(self.s1_cfg.get("exit_trigger_mode", "DYNAMIC_PHASE")),
+                    "exit_tighten_after_minutes": int(self.s1_cfg.get("exit_tighten_after_minutes", 75)),
+                    "apply_max_hold_rule": bool(self.s1_cfg.get("apply_max_hold_rule", True)),
+                },
+                "strategy_2_manual_option": {
+                    "enabled": bool(self.s2_cfg.get("enabled", True)),
+                    "option_strike": str(self.s2_cfg.get("option_strike", "ATM")),
+                    "lots": int(self.s2_cfg.get("lots", 2)),
+                    "rotation_enabled": bool(self.s2_cfg.get("rotation_enabled", True)),
+                },
+                "strategy_3_hedge_position": {
+                    "enabled": bool(self.s3_cfg.get("enabled", True)),
+                    "lots": int(self.s3_cfg.get("lots", 1)),
+                    "hedge_itm_depth": int(self.s3_cfg.get("hedge_itm_depth", 1)),
+                    "multi_order_gap_seconds": float(self.s3_cfg.get("multi_order_gap_seconds", self.multi_order_gap)),
+                    "rotation_enabled": bool(self.s3_cfg.get("rotation_enabled", True)),
+                },
+            }
+
+    def update_editable_config(self, patch: dict) -> tuple[bool, str, dict]:
+        """Validate & apply partial config updates live and persist overrides if config_local_path is set."""
+        if not isinstance(patch, dict):
+            return False, "Invalid config payload.", self.get_editable_config()
+        with self.lock:
+            d_patch = patch.get("defaults") or {}
+            if isinstance(d_patch, dict):
+                if "paper_trading" in d_patch:
+                    self.paper_trading = bool(d_patch["paper_trading"])
+                    self.defaults["paper_trading"] = self.paper_trading
+                if "max_losses_per_day" in d_patch:
+                    self.max_losses_per_day = max(0, int(d_patch["max_losses_per_day"]))
+                    self.defaults["max_losses_per_day"] = self.max_losses_per_day
+                    self.daily_loss_cap_reached = self.max_losses_per_day > 0 and self.daily_losses_count >= self.max_losses_per_day
+                if "max_capital_loss_pct" in d_patch:
+                    self.max_capital_loss_pct = max(1.0, min(100.0, float(d_patch["max_capital_loss_pct"])))
+                    self.defaults["max_capital_loss_pct"] = self.max_capital_loss_pct
+                if "max_hold_minutes" in d_patch:
+                    self.max_hold_minutes = max(5.0, float(d_patch["max_hold_minutes"]))
+                    self.defaults["max_hold_minutes"] = self.max_hold_minutes
+                if "min_hold_continue_profit_pct" in d_patch:
+                    self.min_hold_profit_pct = float(d_patch["min_hold_continue_profit_pct"])
+                    self.defaults["min_hold_continue_profit_pct"] = self.min_hold_profit_pct
+                if "scan_refresh_seconds" in d_patch:
+                    self.scan_refresh_sec = max(15.0, float(d_patch["scan_refresh_seconds"]))
+                    self.defaults["scan_refresh_seconds"] = self.scan_refresh_sec
+                if "multi_order_gap_seconds" in d_patch:
+                    self.multi_order_gap = max(0.0, min(30.0, float(d_patch["multi_order_gap_seconds"])))
+                    self.defaults["multi_order_gap_seconds"] = self.multi_order_gap
+                if "max_ask_bid_diff_pct" in d_patch:
+                    self.max_spread_pct = max(0.1, min(20.0, float(d_patch["max_ask_bid_diff_pct"])))
+                    self.defaults["max_ask_bid_diff_pct"] = self.max_spread_pct
+                if "max_ltp_age_seconds" in d_patch:
+                    self.max_ltp_age = max(5.0, float(d_patch["max_ltp_age_seconds"]))
+                    self.defaults["max_ltp_age_seconds"] = self.max_ltp_age
+
+            s1_patch = patch.get("strategy_1_auto_call") or {}
+            if isinstance(s1_patch, dict):
+                allowed_s1 = {
+                    "enabled": bool,
+                    "look_top_n": lambda v: max(1, min(15, int(v))),
+                    "max_open_positions": lambda v: max(1, min(10, int(v))),
+                    "lots_per_position": lambda v: max(1, min(20, int(v))),
+                    "max_capital_per_lot": lambda v: max(1000.0, float(v)),
+                    "fresh_entry_start_time": str,
+                    "ce_fresh_entry_cutoff_time": str,
+                    "pe_fresh_entry_cutoff_time": str,
+                    "require_rising_adx": bool,
+                    "max_entry_adx": lambda v: max(10.0, min(90.0, float(v))),
+                    "min_entry_atr_pct": lambda v: max(0.0, min(10.0, float(v))),
+                    "adx_lot_scaling": bool,
+                    "adx_lot_min_lots": lambda v: max(1, min(10, int(v))),
+                    "adx_lot_max_lots": lambda v: max(1, min(20, int(v))),
+                    "hedge_enabled": bool,
+                    "hedge_trigger_drop_pct": lambda v: max(1.0, min(50.0, float(v))),
+                    "profit_target_pct": lambda v: max(5.0, min(500.0, float(v))),
+                    "exit_trigger_mode": lambda v: str(v).strip().upper(),
+                    "exit_tighten_after_minutes": lambda v: max(5, int(v)),
+                    "apply_max_hold_rule": bool,
+                }
+                for k, conv in allowed_s1.items():
+                    if k in s1_patch:
+                        self.s1_cfg[k] = conv(s1_patch[k])
+
+            s2_patch = patch.get("strategy_2_manual_option") or {}
+            if isinstance(s2_patch, dict):
+                if "enabled" in s2_patch:
+                    self.s2_cfg["enabled"] = bool(s2_patch["enabled"])
+                if "option_strike" in s2_patch:
+                    self.s2_cfg["option_strike"] = str(s2_patch["option_strike"]).strip().upper()
+                if "lots" in s2_patch:
+                    self.s2_cfg["lots"] = max(1, min(20, int(s2_patch["lots"])))
+                if "rotation_enabled" in s2_patch:
+                    self.s2_cfg["rotation_enabled"] = bool(s2_patch["rotation_enabled"])
+
+            s3_patch = patch.get("strategy_3_hedge_position") or {}
+            if isinstance(s3_patch, dict):
+                if "enabled" in s3_patch:
+                    self.s3_cfg["enabled"] = bool(s3_patch["enabled"])
+                if "lots" in s3_patch:
+                    self.s3_cfg["lots"] = max(1, min(20, int(s3_patch["lots"])))
+                if "hedge_itm_depth" in s3_patch:
+                    self.s3_cfg["hedge_itm_depth"] = max(1, min(3, int(s3_patch["hedge_itm_depth"])))
+                if "multi_order_gap_seconds" in s3_patch:
+                    self.s3_cfg["multi_order_gap_seconds"] = max(0.0, min(30.0, float(s3_patch["multi_order_gap_seconds"])))
+                if "rotation_enabled" in s3_patch:
+                    self.s3_cfg["rotation_enabled"] = bool(s3_patch["rotation_enabled"])
+
+            snapshot = self.get_editable_config()
+            if self.config_local_path:
+                try:
+                    existing = {}
+                    if os.path.exists(self.config_local_path):
+                        with open(self.config_local_path, "r", encoding="utf-8") as f:
+                            existing = yaml.safe_load(f) or {}
+                    for sec in ("defaults", "strategy_1_auto_call", "strategy_2_manual_option", "strategy_3_hedge_position"):
+                        existing.setdefault(sec, {}).update(snapshot[sec])
+                    with open(self.config_local_path, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(existing, f, sort_keys=False)
+                except Exception as exc:
+                    log.warning(f"Failed persisting config overrides to {self.config_local_path}: {exc}")
+
+        self._push_sse_payload("health.updated", {"config_updated": True}, persist=False)
+        return True, "Configuration updated.", snapshot
+
     def start(self) -> None:
         if self.running:
             return
         self.running = True
+        self._stop_event.clear()
 
         def _loop():
             log.info("Laxmi Strategy Monitor started.")
-            while self.running:
+            next_tick = time.monotonic()
+            while self.running and not self._stop_event.is_set():
                 try:
                     self.evaluate_once()
                 except Exception as e:
                     log.error(f"Monitor loop error: {e}", exc_info=True)
-                time.sleep(5)
+                next_tick += 5.0
+                now_mono = time.monotonic()
+                if next_tick < now_mono:
+                    next_tick = now_mono + 5.0
+                self._stop_event.wait(timeout=max(0.05, next_tick - now_mono))
 
-        self._monitor_thread = threading.Thread(target=_loop, daemon=True)
+        self._monitor_thread = threading.Thread(target=_loop, daemon=True, name="LaxmiMonitor")
         self._monitor_thread.start()
 
     def stop(self) -> None:
         self.running = False
+        self._stop_event.set()
         self._save_state()
 
     def get_status(self) -> dict:
+        # Refresh MTM quotes OUTSIDE self.lock so slow REST fallbacks never stall WebSocket/HTTP threads
+        mtms = self._refresh_all_positions_mtm()
         with self.lock:
             pos_rows = []
             unreal_total = 0.0
             for pid, pos in self.positions.items():
-                unreal, cap = self._compute_position_mtm(pos)
+                unreal, _ = mtms.get(pid, (0.0, 1.0))
                 unreal_total += unreal
                 legs = []
                 for key in ("main_leg", "hedge_leg", "future_leg"):
@@ -2175,10 +2657,15 @@ class LaxmiStrategyManager:
                     "entry_time": pos.get("entry_time"),
                     "unrealized_pnl": unreal,
                     "realized_pnl": round(float(pos.get("realized_pnl", 0.0)), 2),
+                    "runner_sl_price": pos.get("runner_sl_price"),
+                    "multi_lot_stage": int(pos.get("multi_lot_stage", 0)),
+                    "lots": int(pos.get("lots") or 1),
                     "legs": legs,
                 })
             return {
                 "mode": "PAPER" if self.paper_trading else "LIVE",
+                "broker_auth_state": self.broker_auth_state,
+                "broker_auth_error": self.broker_auth_error,
                 "strategies": self.get_strategy_states(),
                 "paused": self.paused,
                 "shutdown": self.shutdown_triggered,
@@ -2196,4 +2683,5 @@ class LaxmiStrategyManager:
                 "positions": pos_rows,
                 "closed_trades": list(self.closed_trades_log),
                 "recent_orders": list(self.recent_orders_log),
+                "latest_event_id": int(self._event_seq),
             }

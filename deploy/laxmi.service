@@ -1,0 +1,22 @@
+[Unit]
+Description=Laxmi Algorithmic Trading Bot & OpenCharts Bridge
+After=network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/laxmi
+EnvironmentFile=/etc/laxmi/laxmi.env
+Environment="PYTHONUNBUFFERED=1"
+Environment="LAXMI_HEADLESS=1"
+ExecStart=/home/ubuntu/.local/bin/uv run main.py --headless
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

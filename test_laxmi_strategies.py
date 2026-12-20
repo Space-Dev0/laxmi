@@ -2462,3 +2462,479 @@ def test_all_strategies_60m_negative_mtm_exit_and_15pct_shutdown_no_loss_count_c
     assert "S1:KEEP" not in mgr.positions
 
 
+def test_latency_nonblocking_lock_and_candle_cache(base_cfg, sample_csv, tmp_path):
+    import threading
+    from market_utils import CandleCache
+
+    class SlowQuoteFakeMConnect(FakeMConnect):
+        def __init__(self, prices, candles):
+            super().__init__(prices, candles=candles)
+            self.candle_fetch_count = 0
+
+        def get_ohlc(self, keys):
+            time.sleep(0.25)
+            return super().get_ohlc(keys)
+
+        def get_historical_chart(self, seg, tok, interval, frm, to):
+            self.candle_fetch_count += 1
+            return super().get_historical_chart(seg, tok, interval, frm, to)
+
+    prices = {"ABB-EQ": 7405.0, "ABB26DECFUT": 7430.0, "ABB26DEC7400CE": 200.0}
+    mc = SlowQuoteFakeMConnect(prices, candles=_make_crossover_candles("BEARISH"))
+    mgr = LaxmiStrategyManager(mc, base_cfg, instrument_csv=sample_csv, state_file=str(tmp_path / "lat.json"))
+    ok, _ = mgr.enter_manual_option("ABB", "CE", lots=2)
+    assert ok
+
+    # Verify process_tick does NOT block on slow REST quote fetches inside get_status()
+    tick_latencies = []
+
+    def _status_worker():
+        mgr.get_status()
+
+    t = threading.Thread(target=_status_worker)
+    t.start()
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    mgr.process_tick({"instrument_token": 70131, "last_price": 205.0})
+    tick_latencies.append(time.monotonic() - t0)
+    t.join(timeout=5.0)
+    assert tick_latencies[0] < 0.05
+
+    # Verify CandleCache serves repeat calls within same 5m bar with 1 broker fetch
+    cache = CandleCache(refresh_seconds=20.0)
+    from market_utils import fetch_5m_candles
+    df1 = cache.get_5m_candles(mc, "NFO", 58879, live_ltp=7435.0, fetch_fn=fetch_5m_candles)
+    df2 = cache.get_5m_candles(mc, "NFO", 58879, live_ltp=7436.0, fetch_fn=fetch_5m_candles)
+    assert df1 is not None and df2 is not None
+    assert mc.candle_fetch_count == 1
+    assert float(df2["close"].iloc[-1]) == 7436.0
+
+
+def test_mticker_ping_and_o1_catalog_lookup(sample_csv):
+    from tradingapi_a.mticker import MTickerClientProtocol, MTickerClientFactory
+    cat = InstrumentCatalog(sample_csv)
+    assert cat.get_by_tradingsymbol("ABB26DEC7400CE")["instrument_token"] == 70131
+    assert cat.get_tick_size(symbol="ABB26DECFUT") == 0.05
+
+    class FakeReactor:
+        def __init__(self):
+            self.scheduled = []
+
+        def callLater(self, delay, fn):
+            self.scheduled.append((delay, fn))
+            return None
+
+    factory = MTickerClientFactory("wss://ws.mstock.trade")
+    factory.reactor = FakeReactor()
+    factory.debug = True
+    proto = MTickerClientProtocol()
+    proto.factory = factory
+    pings = []
+    proto.sendPing = lambda: pings.append(True)
+    proto._loop_ping()
+    assert len(pings) == 1
+    proto.onPong(b"ok")  # must not raise TypeError when debug=True
+
+
+def test_bridge_auth_chart_bundle_config_and_events(base_cfg, sample_csv, tmp_path, monkeypatch):
+    import json
+    import urllib.error
+    import urllib.request
+    import pandas as pd
+    import laxmi_opencharts_bridge as oc_mod
+
+    prices = {"ABB-EQ": 7405.0, "ABB26DECFUT": 7430.0, "ABB26DEC7400CE": 150.0}
+    mgr = LaxmiStrategyManager(
+        FakeMConnect(prices),
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "auth_oc.json"),
+    )
+    bridge = oc_mod.LaxmiOpenChartsBridge(mgr, host="127.0.0.1", port=0, api_token="secret-tok-123")
+
+    base_dt = pd.Timestamp("2026-12-16 09:15:00+05:30")
+    sample_df = pd.DataFrame([
+        {
+            "dt": base_dt + pd.Timedelta(minutes=5 * i),
+            "open": 7400.0 + i,
+            "high": 7410.0 + i,
+            "low": 7395.0 + i,
+            "close": 7405.0 + i,
+            "volume": 1000.0 + i,
+        }
+        for i in range(40)
+    ])
+    monkeypatch.setattr(bridge.market_cache, "fetch_yahoo_df", lambda *a, **kw: sample_df)
+    monkeypatch.setattr(oc_mod, "fetch_5m_candles", lambda *a, **kw: None)
+
+    bridge.start(blocking=False)
+    try:
+        port = bridge._server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        # Unauthenticated /api/healthz succeeds, but /api/opencharts/* requires Bearer token
+        with urllib.request.urlopen(f"{base}/api/healthz") as r:
+            assert r.status == 200
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/api/opencharts/health")
+        assert exc_info.value.code == 401
+
+        hdrs = {"Authorization": "Bearer secret-tok-123", "Content-Type": "application/json"}
+
+        # Enter S2 via strategy-action -> creates trade marker & SSE event
+        req_s2 = urllib.request.Request(
+            f"{base}/api/opencharts/strategy-action",
+            data=json.dumps({"action": "quick_trade", "command": "buy_call", "symbol": "ABB", "lots": 2}).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_s2) as r:
+            s2_res = json.loads(r.read().decode("utf-8"))
+        assert s2_res["ok"] is True
+
+        # Chart bundle returns candles, EMA/ADX/ATR indicators, and bot BUY marker
+        req_bundle = urllib.request.Request(f"{base}/api/opencharts/chart-bundle?symbol=ABB&timeframe=5m&limit=40", headers=hdrs)
+        with urllib.request.urlopen(req_bundle) as r:
+            bundle = json.loads(r.read().decode("utf-8"))
+        assert len(bundle["candles"]) == 40
+        assert len(bundle["indicators"]["ema_c5"]) == 40
+        assert len(bundle["indicators"]["adx14"]) == 40
+        assert len(bundle["markers"]) == 1
+        assert bundle["markers"][0]["side"] == "BUY"
+        assert bundle["markers"][0]["strategy"] == "S2"
+
+        # Events catch-up returns the trade.executed event
+        req_ev = urllib.request.Request(f"{base}/api/opencharts/events?since_id=0", headers=hdrs)
+        with urllib.request.urlopen(req_ev) as r:
+            ev_res = json.loads(r.read().decode("utf-8"))
+        assert len(ev_res["events"]) == 1
+        assert ev_res["events"][0]["type"] == "trade.executed"
+
+        # Config GET & POST updates live parameters
+        req_cfg = urllib.request.Request(
+            f"{base}/api/opencharts/config",
+            data=json.dumps({"strategy_1_auto_call": {"max_open_positions": 4, "max_entry_adx": 38.5}}).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cfg) as r:
+            cfg_res = json.loads(r.read().decode("utf-8"))
+        assert cfg_res["ok"] is True
+        assert mgr.s1_cfg["max_open_positions"] == 4
+        assert mgr.s1_cfg["max_entry_adx"] == 38.5
+    finally:
+        bridge.stop()
+
+
+def test_two_day_intraday_backtest_timing_arrows_and_notifications(base_cfg, sample_csv, tmp_path, monkeypatch):
+    """
+    Simulate 2 full IST trading days (2026-12-16 and 2026-12-17) verifying:
+      - Exact entry windows (09:45 start, 12:00 CE cutoff, 10:30 PE cutoff)
+      - S1 hedge at -10%, 20/40/60 multi-lot trailing, 90m < 2% hold rule, 15:15 EOD square-off
+      - S2 CE<->PE rotation and S3 Future-only rotation
+      - Midnight / Day-2 IST rollover resetting daily counters & EOD flag
+      - Trade BUY/SELL arrow markers and SSE notification event stream accuracy
+    """
+    import laxmi_opencharts_bridge as oc_mod
+    from instrument_utils import has_active_fo_contracts
+
+    exp = "2026-12-29"
+    csv_file = tmp_path / "bt_inst.csv"
+    csv_file.write_text("\n".join([
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "13,13,ABB-EQ,ABB INDIA LTD,, , ,0.05,1,EQ,NSE,NSE",
+        "14,14,HAL-EQ,HINDUSTAN AERONAUTICS,, , ,0.05,1,EQ,NSE,NSE",
+        f"99901,99901,NIFTY26DECFUT,NIFTY,,{exp},0,0.10,75,XX,NFO,NFO",
+        f"58879,58879,ABB26DECFUT,ABB,,{exp},0,0.05,125,XX,NFO,NFO",
+        f"70131,70131,ABB26DEC7400CE,ABB,,{exp},7400,0.05,125,CE,NFO,NFO",
+        f"70132,70132,ABB26DEC7400PE,ABB,,{exp},7400,0.05,125,PE,NFO,NFO",
+        f"70152,70152,ABB26DEC7200PE,ABB,,{exp},7200,0.05,125,PE,NFO,NFO",
+        f"70171,70171,ABB26DEC7600PE,ABB,,{exp},7600,0.05,125,PE,NFO,NFO",
+        f"58880,58880,HAL26DECFUT,HAL,,{exp},0,0.05,150,XX,NFO,NFO",
+        f"70231,70231,HAL26DEC4000CE,HAL,,{exp},4000,0.05,150,CE,NFO,NFO",
+        f"70232,70232,HAL26DEC4000PE,HAL,,{exp},4000,0.05,150,PE,NFO,NFO",
+    ]), encoding="utf-8")
+    assert has_active_fo_contracts(str(csv_file), today=datetime(2026, 12, 16, tzinfo=IST).date())
+
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "paper_trading": True,
+        "square_off_time": "15:15",
+        "max_hold_minutes": 90,
+        "min_hold_continue_profit_pct": 2.0,
+        "scan_refresh_seconds": 60,
+        "multi_lot_trailing": {
+            "leg_1": {"book_profit_pct": 20.0, "runner_sl_multiplier": 1.10},
+            "leg_2": {"book_profit_pct": 40.0, "runner_sl_multiplier": 1.20},
+            "leg_3": {"book_profit_pct": 60.0},
+        },
+    }
+    cfg["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "enabled": True,
+        "call_links": ["https://chartink.com/screener/backtest-ce"],
+        "put_links": ["https://chartink.com/screener/backtest-pe"],
+        "look_top_n": 3,
+        "fresh_entry_start_time": "09:45",
+        "ce_fresh_entry_cutoff_time": "12:00",
+        "pe_fresh_entry_cutoff_time": "10:30",
+        "nifty_regime_filter_enabled": True,
+        "nifty_regime_symbol": "NIFTY",
+        "nifty_fast_ema_period": 5,
+        "nifty_slow_ema_period": 25,
+        "nifty_bearish_buffer_pct": 0.05,
+        "option_strike_order": ["ATM"],
+        "lots_per_position": 3,
+        "max_open_positions": 3,
+        "max_capital_per_lot": 25000.0,
+        "require_rising_adx": True,
+        "adx_slope_bars": 3,
+        "max_entry_adx": 40.0,
+        "min_entry_atr_pct": 0.25,
+        "adx_lot_scaling": False,
+        "hedge_enabled": True,
+        "hedge_trigger_drop_pct": 10.0,
+        "hedge_otm_depth": 1,
+        "profit_target_pct": 60.0,
+        "rotation_mode": "EXIT_ON_FIRST_ROTATION",
+        "exit_trigger_mode": "DYNAMIC_PHASE",
+        "exit_tighten_after_minutes": 75,
+        "apply_max_hold_rule": True,
+    }
+
+    prices = {
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7410.0,
+        "ABB26DEC7400CE": 150.0,
+        "ABB26DEC7400PE": 140.0,
+        "ABB26DEC7200PE": 60.0,
+        "ABB26DEC7600PE": 250.0,
+        "HAL-EQ": 4005.0,
+        "HAL26DECFUT": 4010.0,
+        "HAL26DEC4000CE": 130.0,
+        "HAL26DEC4000PE": 120.0,
+    }
+
+    sim_now = [datetime(2026, 12, 16, 9, 30, tzinfo=IST)]
+    mgr = LaxmiStrategyManager(
+        FakeMConnect(prices),
+        cfg,
+        instrument_csv=str(csv_file),
+        state_file=str(tmp_path / "bt_2day.json"),
+        now_fn=lambda: sim_now[0],
+        time_fn=lambda: sim_now[0].timestamp(),
+    )
+    bridge = oc_mod.LaxmiOpenChartsBridge(mgr, host="127.0.0.1", port=0)
+
+    def make_regime_df(bullish: bool, bar_dt: datetime) -> pd.DataFrame:
+        rows = []
+        for i in range(40):
+            c = (25500.0 + i * 8.0) if bullish else (26000.0 - i * 8.0)
+            rows.append({
+                "dt": bar_dt - timedelta(minutes=5 * (39 - i)),
+                "open": c - 4.0, "high": c + 15.0, "low": c - 15.0, "close": c,
+                "volume": 1000.0,
+            })
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    def make_stock_df(trend: str, bar_dt: datetime, base_px: float = 7400.0) -> pd.DataFrame:
+        scale = base_px / 7400.0
+        rows = []
+        for i in range(40):
+            if i < 32:
+                c = base_px + (12.0 if i % 2 == 0 else -12.0) * scale
+                h, l = c + 22.0 * scale, c - 22.0 * scale
+            elif trend == "UP":
+                step = i - 31
+                c = base_px + step * 18.0 * scale
+                h, l = c + 24.0 * scale, c - 14.0 * scale
+            elif trend == "BEAR_CROSS":
+                if i < 38:
+                    c = base_px + (i - 31) * 14.0 * scale
+                    h, l = c + 20.0 * scale, c - 12.0 * scale
+                elif i == 38:
+                    c = base_px - 180.0 * scale
+                    h, l = base_px + 20.0 * scale, base_px - 190.0 * scale
+                else:
+                    c = base_px - 185.0 * scale
+                    h, l = base_px - 170.0 * scale, base_px - 195.0 * scale
+            else:  # DOWN
+                step = i - 31
+                c = base_px - step * 16.0 * scale
+                h, l = c + 14.0 * scale, c - 24.0 * scale
+            rows.append({
+                "dt": bar_dt - timedelta(minutes=5 * (39 - i)),
+                "open": (c - 4.0 * scale) if trend != "BEAR_CROSS" or i != 38 else (base_px + 15.0 * scale),
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": 1500.0,
+            })
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    state_flags = {"nifty_bull": True, "abb_trend": "UP", "hal_trend": "UP", "candidates": ["ABB"]}
+    monkeypatch.setattr(mgr.chartink, "fetch_screener_candidates", lambda url: [{"nsecode": s} for s in state_flags["candidates"]])
+
+    import laxmi_strategy_engine as eng_mod
+    def fake_candles(mc, exch, tok):
+        if int(tok) == 99901:
+            return make_regime_df(state_flags["nifty_bull"], sim_now[0])
+        if int(tok) == 58879:
+            return make_stock_df(state_flags["abb_trend"], sim_now[0], 7400.0)
+        return make_stock_df(state_flags["hal_trend"], sim_now[0], 4000.0)
+
+    monkeypatch.setattr(eng_mod, "fetch_5m_candles", fake_candles)
+
+    # --- DAY 1 (2026-12-16) ---
+    # 09:30 -> before 09:45 S1 start window
+    ok_early, msg_early = mgr.run_strategy_1_scan(force=False)
+    assert not ok_early and "Outside Strategy 1 entry window" in msg_early
+
+    # 09:50 -> S1 enters ABB ATM CE (3 lots)
+    sim_now[0] = datetime(2026, 12, 16, 9, 50, tzinfo=IST)
+    mgr.evaluate_once()
+    assert "S1:ABB" in mgr.positions
+    assert mgr.positions["S1:ABB"]["lots"] == 3
+    assert mgr.positions["S1:ABB"]["entry_time"] == "09:50"
+    entry_px = float(mgr.positions["S1:ABB"]["main_leg"]["entry_price"])
+
+    # 10:25 -> ABB CE drops -12% (<= -10%) -> triggers OTM-1 PE hedge
+    sim_now[0] = datetime(2026, 12, 16, 10, 25, tzinfo=IST)
+    prices["ABB26DEC7400CE"] = 132.0
+    mgr.evaluate_once()
+    assert mgr.positions["S1:ABB"]["hedge_leg"] is not None
+    assert mgr.positions["S1:ABB"]["hedge_leg"]["tradingsymbol"] == "ABB26DEC7200PE"
+
+    # 10:45 -> ABB CE rallies +22% (+20% Leg 1 book -> 1.10x runner SL) -> +42% (Leg 2) -> +62% (Final exit)
+    sim_now[0] = datetime(2026, 12, 16, 10, 45, tzinfo=IST)
+    prices["ABB26DEC7400CE"] = 183.0  # > +20%
+    mgr.evaluate_once()
+    assert mgr.positions["S1:ABB"]["multi_lot_stage"] == 1
+    assert mgr.positions["S1:ABB"]["runner_sl_price"] == pytest.approx(round(entry_px * 1.10, 2), abs=0.05)
+
+    sim_now[0] = datetime(2026, 12, 16, 10, 55, tzinfo=IST)
+    prices["ABB26DEC7400CE"] = 213.0  # > +40%
+    mgr.evaluate_once()
+    assert mgr.positions["S1:ABB"]["multi_lot_stage"] == 2
+    assert mgr.positions["S1:ABB"]["runner_sl_price"] == pytest.approx(round(entry_px * 1.20, 2), abs=0.05)
+
+    sim_now[0] = datetime(2026, 12, 16, 11, 5, tzinfo=IST)
+    prices["ABB26DEC7400CE"] = 243.0  # +62%
+    mgr.evaluate_once()
+    assert "S1:ABB" not in mgr.positions
+
+    # 12:05 -> past 12:00 CE cutoff -> new S1 CE scan must be blocked
+    sim_now[0] = datetime(2026, 12, 16, 12, 5, tzinfo=IST)
+    state_flags["candidates"] = ["HAL"]
+    ok_late, msg_late = mgr.run_strategy_1_scan(force=False)
+    assert not ok_late and "Outside Strategy 1 entry window" in msg_late
+
+    # 13:00 -> Manual S2 (HAL CE) and S3 (ABB LONG)
+    sim_now[0] = datetime(2026, 12, 16, 13, 0, tzinfo=IST)
+    ok_s2, _ = mgr.enter_manual_option("HAL", "CE")
+    ok_s3, _ = mgr.enter_hedge_position("ABB", "LONG")
+    assert ok_s2 and ok_s3
+
+    # 13:30 -> Bearish crossover rotates S2 HAL CE->PE and S3 ABB Future BUY->SELL
+    sim_now[0] = datetime(2026, 12, 16, 13, 30, tzinfo=IST)
+    state_flags["hal_trend"] = "BEAR_CROSS"
+    state_flags["abb_trend"] = "BEAR_CROSS"
+    mgr.evaluate_once()
+    assert mgr.positions["S2:HAL"]["main_leg"]["opt_type"] == "PE"
+    assert mgr.positions["S3:ABB"]["future_leg"]["side"] == "SELL"
+
+    # 15:15 -> Hard EOD square-off closes all Day 1 positions
+    sim_now[0] = datetime(2026, 12, 16, 15, 15, tzinfo=IST)
+    mgr.evaluate_once()
+    assert mgr.eod_done_today is True
+    assert len(mgr.positions) == 0
+
+    # --- DAY 2 (2026-12-17) ---
+    # 09:15 -> Rollover resets daily flags, eod_done_today, and s1_entered_today
+    sim_now[0] = datetime(2026, 12, 17, 9, 15, tzinfo=IST)
+    state_flags["nifty_bull"] = False
+    state_flags["hal_trend"] = "DOWN"
+    state_flags["candidates"] = ["HAL"]
+    mgr.evaluate_once()
+    assert mgr.eod_done_today is False
+    assert mgr.daily_losses_count == 0
+    assert mgr.daily_realized_pnl == 0.0
+    assert len(mgr.s1_entered_today) == 0
+
+    # 09:55 -> NIFTY bearish -> S1 enters HAL ATM PE
+    sim_now[0] = datetime(2026, 12, 17, 9, 55, tzinfo=IST)
+    prices["HAL26DEC4000PE"] = 120.0
+    mgr.evaluate_once()
+    assert "S1:HAL" in mgr.positions
+    assert mgr.positions["S1:HAL"]["opt_type"] == "PE"
+    assert mgr.positions["S1:HAL"]["entry_time"] == "09:55"
+
+    # 10:35 -> past 10:30 PE cutoff -> fresh PE entry blocked
+    sim_now[0] = datetime(2026, 12, 17, 10, 35, tzinfo=IST)
+    state_flags["candidates"] = ["ABB"]
+    ok_pe_late, msg_pe_late = mgr.run_strategy_1_scan(force=False)
+    assert not ok_pe_late and "outside" in msg_pe_late.lower() and "09:45-10:30" in msg_pe_late
+
+    # 11:25 -> 90m held below +2% profit -> HOLD_90M_BELOW_2PCT triggers!
+    sim_now[0] = datetime(2026, 12, 17, 11, 25, tzinfo=IST)
+    prices["HAL26DEC4000PE"] = 121.0  # +0.83% (< 2%)
+    mgr.evaluate_once()
+    assert "S1:HAL" not in mgr.positions
+
+    # 15:15 -> Day 2 EOD flag triggers cleanly
+    sim_now[0] = datetime(2026, 12, 17, 15, 15, tzinfo=IST)
+    mgr.evaluate_once()
+    assert mgr.eod_done_today is True
+
+    # Verify markers & notification events for Chart & Alerts UI
+    abb_markers = mgr.get_trade_markers("ABB")
+    hal_markers = mgr.get_trade_markers("HAL")
+    assert any(m["side"] == "BUY" and m["strategy"] == "S1" for m in abb_markers)
+    assert any(m["side"] == "SELL" and m["strategy"] == "S1" for m in abb_markers)
+    assert any(m["side"] == "BUY" and m["strategy"] == "S2" for m in hal_markers)
+    assert any(m["side"] == "SELL" and m["strategy"] == "S2" for m in hal_markers)
+
+    ev_list = mgr.get_events_since(0)
+    assert len(ev_list) >= 10
+    assert all(e["type"] == "trade.executed" and e["trade"] for e in ev_list)
+
+    # Verify chart-bundle payload carries candles, indicators, and Day 1 / Day 2 markers together
+    def make_day1_slice(bar_end: datetime, bars: int = 80) -> pd.DataFrame:
+        rows = []
+        for i in range(bars):
+            c = 7400.0 + i * 2.0
+            rows.append({
+                "dt": bar_end - timedelta(minutes=5 * (bars - 1 - i)),
+                "open": c - 3.0, "high": c + 12.0, "low": c - 12.0, "close": c, "volume": 1200.0,
+            })
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    monkeypatch.setattr(bridge.market_cache, "get_candles_df", lambda sym, timeframe="5m": make_day1_slice(datetime(2026, 12, 16, 15, 25, tzinfo=IST), 80))
+    bundle_abb = bridge.get_chart_bundle_payload("ABB", timeframe="5m", limit=80)
+    assert len(bundle_abb["candles"]) == 80
+    assert len(bundle_abb["indicators"]["ema_c5"]) == 80
+    assert len(bundle_abb["indicators"]["ema_h14"]) == 80
+    assert len(bundle_abb["markers"]) == len(abb_markers)
+
+    monkeypatch.setattr(bridge.market_cache, "get_candles_df", lambda sym, timeframe="5m": make_stock_df("DOWN", datetime(2026, 12, 17, 11, 30, tzinfo=IST), 4000.0))
+    bundle_hal = bridge.get_chart_bundle_payload("HAL", timeframe="5m", limit=40)
+    assert any(m["side"] == "BUY" and m["strategy"] == "S1" for m in bundle_hal["markers"])
+    assert any(m["side"] == "SELL" and m["strategy"] == "S1" for m in bundle_hal["markers"])
+
+

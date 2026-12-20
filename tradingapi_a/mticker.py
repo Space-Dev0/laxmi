@@ -77,12 +77,12 @@ class MTickerClientProtocol(WebSocketClientProtocol):
     def onPong(self, response):  # noqa
         """Called when pong message is received."""
         if self._last_pong_time and self.factory.debug:
-            default_log("last pong was {} seconds back.".format(time.time() - self._last_pong_time))
+            default_log.debug("last pong was {} seconds back.".format(time.time() - self._last_pong_time))
 
         self._last_pong_time = time.time()
 
         if self.factory.debug:
-            default_log("pong => {}".format(response))
+            default_log.debug("pong => {}".format(response))
 
     """
     Custom helper and exposed methods.
@@ -94,8 +94,16 @@ class MTickerClientProtocol(WebSocketClientProtocol):
             if self._last_ping_time:
                 default_log.debug("last ping was {} seconds back.".format(time.time() - self._last_ping_time))
 
+        # Send WebSocket ping frame to keep connection alive and detect half-open drops
+        try:
+            self.sendPing()
+        except Exception:
+            pass
+
         # Set current time as last ping time
         self._last_ping_time = time.time()
+        if self._last_pong_time is None:
+            self._last_pong_time = self._last_ping_time
 
         # Call self after X seconds
         self._next_ping = self.factory.reactor.callLater(self.PING_INTERVAL, self._loop_ping)
@@ -109,12 +117,13 @@ class MTickerClientProtocol(WebSocketClientProtocol):
         if self._last_pong_time:
             # No pong message since long time, so init reconnect
             last_pong_diff = time.time() - self._last_pong_time
-            if last_pong_diff > (2 * self.PING_INTERVAL):
+            if last_pong_diff > (3 * self.PING_INTERVAL):
                 if self.factory.debug:
                     default_log.debug("Last pong was {} seconds ago. So dropping connection to reconnect.".format(
                         last_pong_diff))
                 # drop existing connection to avoid ghost connection
                 self.dropConnection(abort=True)
+                return
 
         # Call self after X seconds
         self._next_pong_check = self.factory.reactor.callLater(self.PING_INTERVAL, self._loop_pong_check)
@@ -232,6 +241,7 @@ class MTicker(object):
                  connect_timeout=CONNECT_TIMEOUT): #aDDED API_KEY PARAMETER
 
         self.root = root #or self.ROOT_URI
+        self._is_first_connect = True
 
         # Set max reconnect tries
         if reconnect_max_tries > self._maximum_reconnect_max_tries:

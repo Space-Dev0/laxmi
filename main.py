@@ -1,6 +1,8 @@
 import sys
 import os
 import json
+import signal
+import threading
 import yaml
 import logging
 import time
@@ -12,7 +14,7 @@ from tradingapi_a.mconnect import MConnect
 from tradingapi_a.mticker import MTicker
 from chartink_client import get_chartink_client
 from instrument_utils import ensure_fresh_instrument_master
-from laxmi_opencharts_bridge import LaxmiOpenChartsBridge
+from laxmi_opencharts_bridge import LaxmiOpenChartsBridge, OfflineMConnect
 from laxmi_strategy_engine import LaxmiStrategyManager
 
 # Logging Setup
@@ -33,10 +35,49 @@ M_TICKER = None
 SESSION_FILE = ".cache/session_cache.json"
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _deep_merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
 def load_config():
     try:
         with open("config.yaml", "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+            cfg = yaml.safe_load(f) or {}
+
+        local_path = os.environ.get("LAXMI_CONFIG_LOCAL", "config.local.yaml")
+        if os.path.exists(local_path):
+            with open(local_path, "r", encoding="utf-8") as f:
+                local_cfg = yaml.safe_load(f) or {}
+            _deep_merge(cfg, local_cfg)
+        cfg["_config_local_path"] = local_path
+
+        api_set = cfg.setdefault("api_settings", {})
+        if os.environ.get("LAXMI_MSTOCK_API_KEY"):
+            api_set["api_key"] = os.environ["LAXMI_MSTOCK_API_KEY"].strip()
+        if os.environ.get("LAXMI_MSTOCK_USER"):
+            api_set["username"] = os.environ["LAXMI_MSTOCK_USER"].strip()
+        if os.environ.get("LAXMI_MSTOCK_PASS"):
+            api_set["password"] = os.environ["LAXMI_MSTOCK_PASS"].strip()
+
+        ci_set = cfg.setdefault("chartink_auth", {})
+        if os.environ.get("LAXMI_CHARTINK_USER"):
+            ci_set["username"] = os.environ["LAXMI_CHARTINK_USER"].strip()
+        if os.environ.get("LAXMI_CHARTINK_PASS"):
+            ci_set["password"] = os.environ["LAXMI_CHARTINK_PASS"].strip()
+        if os.environ.get("LAXMI_CHARTINK_SESSION"):
+            ci_set["ci_session"] = os.environ["LAXMI_CHARTINK_SESSION"].strip()
+
+        oc_set = cfg.setdefault("opencharts", {})
+        if os.environ.get("LAXMI_OPENCHARTS_HOST"):
+            oc_set["host"] = os.environ["LAXMI_OPENCHARTS_HOST"].strip()
+        if os.environ.get("LAXMI_OPENCHARTS_PORT", "").isdigit():
+            oc_set["port"] = int(os.environ["LAXMI_OPENCHARTS_PORT"])
+        return cfg
     except Exception as e:
         log.critical(f"Config load error: {e}")
         sys.exit(1)
@@ -330,6 +371,15 @@ def handle_console_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
     return True
 
 
+def _attach_live_mstock(mconnect: MConnect, api_key: str, access_token: str, mgr: LaxmiStrategyManager) -> None:
+    mconnect.set_access_token(access_token)
+    mconnect.set_api_key(api_key)
+    ensure_fresh_instrument_master(mconnect, "instrument_master.csv")
+    init_websocket(api_key, access_token)
+    M_TICKER.connect(threaded=True)
+    mgr.attach_broker_session(mconnect, ticker=M_TICKER, instrument_csv="instrument_master.csv")
+
+
 def main():
     global STRATEGY_MANAGER
     log.info("--- mStock Trading Bot Starting ---")
@@ -337,61 +387,143 @@ def main():
     # 1. Load Config & Apply CLI Flags
     config = load_config()
     startup_cmds = apply_cli_overrides(config, sys.argv[1:])
+    headless = "--headless" in sys.argv or os.environ.get("LAXMI_HEADLESS") == "1"
 
-    api_set = config["api_settings"]
+    api_set = config.get("api_settings", {})
     if config.get("chartink_auth", {}).get("enabled"):
         get_chartink_client(config)
 
     # 2. Login / Session Restore
     mconnect = MConnect()
-    log.info("Logging in...")
-
     cached_token = load_session()
+    access_token = None
+    auth_lock = threading.Lock()
+
     if cached_token:
         log.info("Restoring session from cache...")
         mconnect.set_access_token(cached_token)
-        mconnect.set_api_key(api_set["api_key"])
-        access_token = cached_token
+        mconnect.set_api_key(api_set.get("api_key", ""))
+        try:
+            probe = mconnect.get_order_book()
+            probe_js = probe.json() if hasattr(probe, "json") else probe
+            if isinstance(probe_js, dict) and probe_js.get("status") == "error":
+                raise RuntimeError(probe_js.get("message") or "Cached token rejected")
+            access_token = cached_token
+        except Exception as exc:
+            log.warning(f"Cached mStock session invalid/expired ({exc}); clearing cache and requiring OTP.")
+            cached_token = None
+            try:
+                if os.path.exists(SESSION_FILE):
+                    os.remove(SESSION_FILE)
+            except Exception:
+                pass
+
+    if cached_token and access_token:
+        ensure_fresh_instrument_master(mconnect, "instrument_master.csv")
+        mgr = LaxmiStrategyManager(mconnect, config, instrument_csv="instrument_master.csv")
+        init_websocket(api_set.get("api_key", ""), access_token)
+        M_TICKER.connect(threaded=True)
+        mgr.set_ticker(M_TICKER)
+        log.info("Session Established.")
+    elif headless:
+        log.info("Headless mode: no valid cached mStock session; starting bridge in AWAITING_OTP state.")
+        stub = OfflineMConnect(config)
+        stub.awaiting_otp = True
+        mgr = LaxmiStrategyManager(stub, config, instrument_csv="instrument_master.csv")
+        stub.attach_catalog(mgr.catalog)
+        mgr.broker_auth_state = "AWAITING_OTP"
+        mgr.notify_auth_required("Daily mStock OTP required to connect live quotes & orders.")
     else:
-        login_resp = mconnect.login(api_set["username"], api_set["password"])
+        log.info("Logging in...")
+        login_resp = mconnect.login(api_set.get("username", ""), api_set.get("password", ""))
         if login_resp.json().get("status") != "success":
             log.critical(f"Login failed: {login_resp.json()}")
             sys.exit(1)
 
         otp = input("Enter OTP sent to mobile: ")
-        session_resp = mconnect.generate_session(api_set["api_key"], otp, "W")
+        session_resp = mconnect.generate_session(api_set.get("api_key", ""), otp, "W")
         if session_resp.json().get("status") != "success":
             log.critical(f"Session Generation failed: {session_resp.json()}")
             sys.exit(1)
 
         access_token = session_resp.json().get("data", {}).get("access_token")
         save_session(access_token)
+        log.info("Session Established.")
+        ensure_fresh_instrument_master(mconnect, "instrument_master.csv")
+        mgr = LaxmiStrategyManager(mconnect, config, instrument_csv="instrument_master.csv")
+        init_websocket(api_set.get("api_key", ""), access_token)
+        M_TICKER.connect(threaded=True)
+        mgr.set_ticker(M_TICKER)
 
-    log.info("Session Established.")
-
-    # 3. Ensure active instrument master & start unified multi-strategy engine
-    ensure_fresh_instrument_master(mconnect, "instrument_master.csv")
-    mgr = LaxmiStrategyManager(mconnect, config, instrument_csv="instrument_master.csv")
     STRATEGY_MANAGER = mgr
-
-    # 4. Start WebSocket in background thread & Strategy Monitor
-    init_websocket(api_set["api_key"], access_token)
-    M_TICKER.connect(threaded=True)
-    mgr.set_ticker(M_TICKER)
+    mconnect.set_session_expiry_hook(
+        lambda: mgr.notify_auth_required("mStock session expired; submit new OTP.")
+    )
     mgr.start()
+
+    def _headless_request_otp() -> tuple[bool, str]:
+        with auth_lock:
+            u = api_set.get("username", "")
+            p = api_set.get("password", "")
+            if not u or not p:
+                return False, "Broker username/password not configured on server."
+            try:
+                resp = mconnect.login(u, p)
+                js = resp.json()
+                if js.get("status") == "success":
+                    mgr.broker_auth_state = "AWAITING_OTP"
+                    mgr.broker_auth_error = None
+                    return True, "OTP sent to registered mobile."
+                err = str(js.get("message") or js)
+                mgr.broker_auth_error = err
+                return False, err
+            except Exception as exc:
+                mgr.broker_auth_error = str(exc)
+                return False, str(exc)
+
+    def _headless_verify_otp(code: str, mode: str = "otp") -> tuple[bool, str]:
+        with auth_lock:
+            ak = api_set.get("api_key", "")
+            if not ak:
+                return False, "Broker api_key not configured on server."
+            try:
+                if mode == "totp":
+                    resp = mconnect.verify_totp(ak, code)
+                else:
+                    resp = mconnect.generate_session(ak, code, "W")
+                js = resp.json()
+                if js.get("status") != "success":
+                    err = str(js.get("message") or js)
+                    mgr.broker_auth_error = err
+                    return False, err
+                tok = (js.get("data") or {}).get("access_token")
+                if not tok:
+                    return False, "No access_token returned by mStock."
+                save_session(tok)
+                _attach_live_mstock(mconnect, ak, tok, mgr)
+                return True, "mStock session authenticated and live ticker connected."
+            except Exception as exc:
+                mgr.broker_auth_error = str(exc)
+                return False, str(exc)
 
     oc_cfg = config.get("opencharts", {})
     oc_bridge = None
-    if oc_cfg.get("enabled", True):
+    if oc_cfg.get("enabled", True) or headless:
         oc_host = str(oc_cfg.get("host", "127.0.0.1"))
         oc_port = int(oc_cfg.get("port", 8787))
-        oc_bridge = LaxmiOpenChartsBridge(mgr, host=oc_host, port=oc_port)
+        oc_bridge = LaxmiOpenChartsBridge(
+            mgr,
+            host=oc_host,
+            port=oc_port,
+            auth_handlers={"request_otp": _headless_request_otp, "verify_otp": _headless_verify_otp},
+        )
         oc_bridge.start(blocking=False)
 
     print_help()
     states = mgr.get_strategy_states()
     active_list = [k for k, v in states.items() if v]
     print(f">> [ACTIVE MODE: {'PAPER SIMULATION' if mgr.paper_trading else 'LIVE BROKER ORDERS'}]")
+    print(f">> [BROKER AUTH: {mgr.broker_auth_state}]")
     print(f">> [ENABLED STRATEGIES: {', '.join(active_list) if active_list else 'NONE'}]")
     if oc_bridge is not None:
         print(f">> [OPENCHARTS UI & API: http://{oc_cfg.get('host', '127.0.0.1')}:{oc_cfg.get('port', 8787)}]\n")
@@ -403,16 +535,26 @@ def main():
             mgr.stop()
             return
 
-    # 5. Interactive Console Loop
+    # 5. Interactive Console Loop or Headless Signal Wait
     try:
-        while True:
-            try:
-                raw = input("laxmi> ")
-            except EOFError:
-                time.sleep(1)
-                continue
-            if not handle_console_command(raw, mgr):
-                break
+        if headless:
+            stop_evt = threading.Event()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(sig, lambda *_: stop_evt.set())
+                except Exception:
+                    pass
+            while not stop_evt.is_set():
+                stop_evt.wait(timeout=1.0)
+        else:
+            while True:
+                try:
+                    raw = input("laxmi> ")
+                except EOFError:
+                    time.sleep(1)
+                    continue
+                if not handle_console_command(raw, mgr):
+                    break
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:

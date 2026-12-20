@@ -13,10 +13,12 @@ Can run attached to live `main.py` OR standalone (`uv run laxmi_opencharts_bridg
 from __future__ import annotations
 
 import copy
+import hmac
 import json
 import logging
 import mimetypes
 import os
+import queue
 import re
 import threading
 import time
@@ -31,7 +33,14 @@ import requests
 import yaml
 
 from chartink_client import get_chartink_client
-from market_utils import compute_wilder_adx_atr, extract_latest_adx_atr, fetch_5m_candles, fetch_rest_quote
+from market_utils import (
+    CandleCache,
+    compute_chart_indicators,
+    compute_wilder_adx_atr,
+    extract_latest_adx_atr,
+    fetch_5m_candles,
+    fetch_rest_quote,
+)
 
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -162,6 +171,9 @@ def _resample_candles(df: pd.DataFrame | None, rule: str) -> pd.DataFrame | None
     return out
 
 
+_ORIG_BRIDGE_FETCH_5M = fetch_5m_candles
+
+
 class MarketDataBridgeCache:
     """Thread-safe market data fetcher combining live mConnect feeds with Yahoo Finance fallback."""
 
@@ -169,6 +181,7 @@ class MarketDataBridgeCache:
         self.mgr = mgr
         self._lock = threading.RLock()
         self._cache: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
+        self._live_candle_cache = CandleCache(refresh_seconds=15.0)
 
     def fetch_yahoo_df(self, root_symbol: str, yf_interval: str, yf_range: str, resample_rule: str | None = None) -> pd.DataFrame | None:
         key = (root_symbol, yf_interval, yf_range)
@@ -218,6 +231,37 @@ class MarketDataBridgeCache:
             return _resample_candles(df, resample_rule) if resample_rule else df
         return None
 
+    def get_candles_df(self, symbol: str, timeframe: str = "5m") -> pd.DataFrame | None:
+        tf = timeframe if timeframe in TF_TO_YAHOO else "5m"
+        root = _strip_fno_root(symbol)
+
+        mc = getattr(self.mgr, "mconnect", None)
+        if mc is not None and not getattr(mc, "is_offline_stub", False) and not getattr(mc, "awaiting_otp", False) and tf in RESAMPLE_RULES:
+            token_ex = self._resolve_token(symbol)
+            if token_ex is not None:
+                exch, tok = token_ex
+                if fetch_5m_candles is _ORIG_BRIDGE_FETCH_5M:
+                    with self.mgr.lock:
+                        tick = self.mgr.ticks_by_token.get(int(tok))
+                    ws_ltp = float(tick["last_price"]) if tick and float(tick.get("last_price") or 0) > 0 else None
+                    df_live = self._live_candle_cache.get_5m_candles(
+                        mc,
+                        exch,
+                        int(tok),
+                        lookback_days=5,
+                        live_ltp=ws_ltp,
+                        fetch_fn=fetch_5m_candles,
+                    )
+                else:
+                    df_live = fetch_5m_candles(mc, exch, tok, lookback_days=5)
+                if df_live is not None and not df_live.empty:
+                    df_tf = df_live if tf == "5m" else _resample_candles(df_live, RESAMPLE_RULES[tf])
+                    if df_tf is not None and not df_tf.empty:
+                        return df_tf
+
+        yf_int, yf_rng, res_rule = TF_TO_YAHOO[tf]
+        return self.fetch_yahoo_df(root, yf_int, yf_rng, res_rule)
+
     def get_candles(
         self,
         symbol: str,
@@ -226,25 +270,8 @@ class MarketDataBridgeCache:
         from_ms: int | None = None,
         to_ms: int | None = None,
     ) -> list[dict]:
-        tf = timeframe if timeframe in TF_TO_YAHOO else "5m"
-        root = _strip_fno_root(symbol)
-
-        # Prefer live mConnect candles when broker session is live and timeframe >= 5m
-        mc = getattr(self.mgr, "mconnect", None)
-        if mc is not None and not getattr(mc, "is_offline_stub", False) and tf in RESAMPLE_RULES:
-            token_ex = self._resolve_token(symbol)
-            if token_ex is not None:
-                exch, tok = token_ex
-                df_live = fetch_5m_candles(mc, exch, tok, lookback_days=5)
-                if df_live is not None and not df_live.empty:
-                    df_tf = df_live if tf == "5m" else _resample_candles(df_live, RESAMPLE_RULES[tf])
-                    candles = _df_to_opencharts_candles(df_tf, limit=limit, from_ms=from_ms, to_ms=to_ms)
-                    if candles:
-                        return candles
-
-        yf_int, yf_rng, res_rule = TF_TO_YAHOO[tf]
-        df_yf = self.fetch_yahoo_df(root, yf_int, yf_rng, res_rule)
-        return _df_to_opencharts_candles(df_yf, limit=limit, from_ms=from_ms, to_ms=to_ms)
+        df = self.get_candles_df(symbol, timeframe=timeframe)
+        return _df_to_opencharts_candles(df, limit=limit, from_ms=from_ms, to_ms=to_ms)
 
     def _resolve_token(self, symbol: str) -> tuple[str, int] | None:
         sym = str(symbol or "").strip().upper()
@@ -255,9 +282,9 @@ class MarketDataBridgeCache:
         fut = cat.get_current_month_future(_strip_fno_root(sym))
         if fut and _strip_fno_root(sym) == sym:
             return fut.get("exchange", "NFO"), int(fut["instrument_token"])
-        for c in cat.by_token.values():
-            if str(c.get("tradingsymbol", "")).upper() == sym:
-                return c.get("exchange", "NFO"), int(c["instrument_token"])
+        by_ts = cat.get_by_tradingsymbol(sym) if hasattr(cat, "get_by_tradingsymbol") else None
+        if by_ts:
+            return by_ts.get("exchange", "NFO"), int(by_ts["instrument_token"])
         return None
 
     def get_quote(self, symbol: str) -> dict | None:
@@ -293,9 +320,10 @@ class MarketDataBridgeCache:
     def get_tick_size(self, symbol: str) -> float:
         sym = str(symbol or "").strip().upper()
         cat = self.mgr.catalog
-        for c in cat.by_token.values():
-            if str(c.get("tradingsymbol", "")).upper() == sym:
-                return float(c.get("tick_size") or 0.05)
+        if hasattr(cat, "get_by_tradingsymbol"):
+            by_ts = cat.get_by_tradingsymbol(sym)
+            if by_ts and float(by_ts.get("tick_size") or 0.0) > 0:
+                return float(by_ts["tick_size"])
         fut = cat.get_current_month_future(_strip_fno_root(sym))
         if fut:
             return float(fut.get("tick_size") or 0.05)
@@ -346,6 +374,7 @@ class OfflineMConnect:
     """Offline/paper-mode mConnect stub backed by Yahoo 5m data so OpenCharts runs standalone without OTP."""
 
     is_offline_stub = True
+    awaiting_otp = False
 
     def __init__(self, config: dict):
         self.config = config
@@ -414,8 +443,17 @@ def create_standalone_manager(config_path: str = "config.yaml", instrument_csv: 
     from laxmi_strategy_engine import LaxmiStrategyManager
 
     with open(config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = yaml.safe_load(f) or {}
     cfg = copy.deepcopy(cfg)
+    local_path = os.environ.get("LAXMI_CONFIG_LOCAL", "config.local.yaml")
+    if os.path.exists(local_path):
+        with open(local_path, "r", encoding="utf-8") as f:
+            local_cfg = yaml.safe_load(f) or {}
+        for k, v in local_cfg.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
     cfg.setdefault("defaults", {})["paper_trading"] = True
     if cfg.get("chartink_auth", {}).get("enabled"):
         get_chartink_client(cfg)
@@ -434,14 +472,34 @@ class LaxmiOpenChartsBridge:
         host: str = "127.0.0.1",
         port: int = 8787,
         static_dir: str | None = None,
+        api_token: str | None = None,
+        auth_handlers: dict | None = None,
     ):
         self.mgr = mgr
         self.host = host
         self.port = int(port)
         self.static_dir = static_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "opencharts", "dist")
+        self.api_token = (api_token if api_token is not None else os.environ.get("LAXMI_API_TOKEN", "")).strip() or None
+        self.auth_handlers = auth_handlers or {}
         self.market_cache = MarketDataBridgeCache(mgr)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def is_authorized(self, headers, qs: dict) -> bool:
+        if not self.api_token:
+            return True
+        auth_hdr = str(headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            if hmac.compare_digest(tok, self.api_token):
+                return True
+        x_tok = str(headers.get("X-Laxmi-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok, self.api_token):
+            return True
+        q_tok = str((qs.get("token") or [""])[0]).strip()
+        if q_tok and hmac.compare_digest(q_tok, self.api_token):
+            return True
+        return False
 
     def get_symbols_payload(self) -> list[dict]:
         syms: dict[str, dict] = {}
@@ -602,12 +660,102 @@ class LaxmiOpenChartsBridge:
     def get_health_payload(self) -> dict:
         st = self.mgr.get_status()
         regime = self.market_cache.compute_nifty_regime_snapshot()
+        running_syms = ["NIFTY"]
+        for p in st.get("positions", []):
+            sym = _strip_fno_root(p.get("symbol", ""))
+            if sym and sym not in running_syms:
+                running_syms.append(sym)
         return {
             **st,
             "s1_nifty_regime": regime,
             "s1_last_scan_candidates": st.get("s1_last_scan_candidates", []),
             "s1_last_scan_time": st.get("s1_last_scan_time"),
+            "running_symbols": running_syms,
+            "server_time_ist": datetime.now(tz=IST).isoformat(),
+            "auth_required": bool(self.api_token),
         }
+
+    def get_chart_bundle_payload(
+        self,
+        symbol: str,
+        timeframe: str = "5m",
+        limit: int = 200,
+    ) -> dict:
+        root = _strip_fno_root(symbol)
+        df = self.market_cache.get_candles_df(symbol, timeframe=timeframe)
+        candles = _df_to_opencharts_candles(df, limit=limit)
+        slow_p = int(self.mgr.s1_cfg.get("nifty_slow_ema_period", 25)) if root == "NIFTY" else 20
+        indicators_full = compute_chart_indicators(df, slow_ema_period=slow_p)
+        if limit and len(indicators_full["times"]) > limit:
+            slice_idx = len(indicators_full["times"]) - limit
+            indicators = {k: v[slice_idx:] for k, v in indicators_full.items()}
+        else:
+            indicators = indicators_full
+
+        markers = self.mgr.get_trade_markers(root) if hasattr(self.mgr, "get_trade_markers") else []
+        if candles:
+            min_t = candles[0]["time"]
+            markers = [m for m in markers if int(m.get("time") or 0) >= min_t - 3600]
+
+        active_pos = None
+        with self.mgr.lock:
+            for p in self.mgr.positions.values():
+                if _strip_fno_root(p.get("symbol", "")) == root:
+                    active_pos = {
+                        "id": p["id"],
+                        "strategy": p["strategy"],
+                        "symbol": p["symbol"],
+                        "entry_time": p.get("entry_time"),
+                        "lots": int(p.get("lots") or 1),
+                        "runner_sl_price": p.get("runner_sl_price"),
+                        "realized_pnl": round(float(p.get("realized_pnl", 0.0)), 2),
+                    }
+                    break
+
+        return {
+            "symbol": symbol.upper(),
+            "rootSymbol": root,
+            "timeframe": timeframe,
+            "candles": candles,
+            "indicators": indicators,
+            "markers": markers,
+            "quote": self.market_cache.get_quote(symbol),
+            "activePosition": active_pos,
+        }
+
+    def handle_auth_action(self, action: str, body: dict) -> tuple[bool, dict]:
+        act = action.lower().strip()
+        if act == "status":
+            return True, {
+                "broker_auth_state": getattr(self.mgr, "broker_auth_state", "UNKNOWN"),
+                "broker_auth_error": getattr(self.mgr, "broker_auth_error", None),
+                "paper_trading": bool(self.mgr.paper_trading),
+            }
+        if act == "request-otp":
+            fn = self.auth_handlers.get("request_otp")
+            if not fn:
+                return False, {"error": "OTP request handler not configured in this mode."}
+            ok, msg = fn()
+            return ok, {"ok": ok, "message": msg, "broker_auth_state": getattr(self.mgr, "broker_auth_state", "UNKNOWN")}
+        if act == "verify-otp":
+            fn = self.auth_handlers.get("verify_otp")
+            if not fn:
+                return False, {"error": "OTP verification handler not configured in this mode."}
+            otp = str(body.get("otp") or "").strip()
+            mode = str(body.get("mode") or "otp").strip().lower()
+            if not otp:
+                return False, {"error": "OTP / TOTP value is required."}
+            ok, msg = fn(otp, mode=mode)
+            return ok, {"ok": ok, "message": msg, "broker_auth_state": getattr(self.mgr, "broker_auth_state", "UNKNOWN")}
+        if act == "chartink-cookie":
+            cookie = str(body.get("ci_session") or "").strip()
+            if not cookie:
+                return False, {"error": "ci_session cookie value is required."}
+            if "ci_session=" in cookie:
+                cookie = cookie.split("ci_session=")[-1].split(";")[0].strip()
+            self.mgr.chartink.set_ci_session(cookie)
+            return True, {"ok": True, "message": "Chartink ci_session cookie updated."}
+        return False, {"error": f"Unknown auth action: {action}"}
 
     def handle_place_order(self, body: dict) -> tuple[bool, dict]:
         sym = _strip_fno_root(body.get("symbol", ""))
@@ -722,14 +870,27 @@ class LaxmiOpenChartsBridge:
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Laxmi-Token")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+
+            def _require_auth(self, qs: dict) -> bool:
+                if bridge.is_authorized(self.headers, qs):
+                    return True
+                self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
+                return False
 
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 qs = urllib.parse.parse_qs(parsed.query)
+
+                if path == "/api/healthz":
+                    return self._send_json(200, {"ok": True, "server_time_ist": datetime.now(tz=IST).isoformat()})
+
+                if path.startswith("/api/opencharts/"):
+                    if not self._require_auth(qs):
+                        return
 
                 if path == "/api/opencharts/health":
                     return self._send_json(200, bridge.get_health_payload())
@@ -749,6 +910,28 @@ class LaxmiOpenChartsBridge:
                         to_ms=int(to_s) if to_s else None,
                     )
                     return self._send_json(200, candles)
+                if path == "/api/opencharts/chart-bundle":
+                    sym = (qs.get("symbol") or ["NIFTY"])[0]
+                    tf = (qs.get("timeframe") or ["5m"])[0]
+                    lim_s = (qs.get("limit") or ["200"])[0]
+                    return self._send_json(
+                        200,
+                        bridge.get_chart_bundle_payload(sym, timeframe=tf, limit=int(lim_s) if lim_s else 200),
+                    )
+                if path == "/api/opencharts/markers":
+                    sym = (qs.get("symbol") or [None])[0]
+                    markers = bridge.mgr.get_trade_markers(sym) if hasattr(bridge.mgr, "get_trade_markers") else []
+                    return self._send_json(200, markers)
+                if path == "/api/opencharts/events":
+                    since_id = int((qs.get("since_id") or ["0"])[0] or 0)
+                    events = bridge.mgr.get_events_since(since_id) if hasattr(bridge.mgr, "get_events_since") else []
+                    return self._send_json(200, {"events": events, "latest_event_id": bridge.get_health_payload().get("latest_event_id", 0)})
+                if path == "/api/opencharts/config":
+                    cfg = bridge.mgr.get_editable_config() if hasattr(bridge.mgr, "get_editable_config") else {}
+                    return self._send_json(200, cfg)
+                if path == "/api/opencharts/auth/status":
+                    ok, res = bridge.handle_auth_action("status", {})
+                    return self._send_json(200 if ok else 400, res)
                 if path == "/api/opencharts/quote":
                     sym = (qs.get("symbol") or ["NIFTY"])[0]
                     q = bridge.market_cache.get_quote(sym)
@@ -770,6 +953,9 @@ class LaxmiOpenChartsBridge:
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+                if path.startswith("/api/opencharts/") and not self._require_auth(qs):
+                    return
                 body = self._read_json()
 
                 if path == "/api/opencharts/orders":
@@ -778,11 +964,21 @@ class LaxmiOpenChartsBridge:
                 if path == "/api/opencharts/strategy-action":
                     ok, msg = bridge.handle_strategy_action(body)
                     return self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "health": bridge.get_health_payload()})
+                if path == "/api/opencharts/config":
+                    ok, msg, cfg = bridge.mgr.update_editable_config(body)
+                    return self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "config": cfg, "health": bridge.get_health_payload()})
+                if path.startswith("/api/opencharts/auth/"):
+                    act = path[len("/api/opencharts/auth/"):]
+                    ok, res = bridge.handle_auth_action(act, body)
+                    return self._send_json(200 if ok else 400, res)
                 return self._send_json(404, {"error": f"Unknown endpoint {path}"})
 
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+                if path.startswith("/api/opencharts/") and not self._require_auth(qs):
+                    return
                 if path == "/api/opencharts/positions":
                     ok, msg = bridge.mgr.exit_position("ALL", reason="OPENCHARTS_CLOSE_ALL")
                     return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
@@ -795,35 +991,72 @@ class LaxmiOpenChartsBridge:
             def _serve_sse(self, qs: dict) -> None:
                 sym_csv = (qs.get("symbols") or ["NIFTY"])[0]
                 watched = [s.strip().upper() for s in sym_csv.split(",") if s.strip()][:8] or ["NIFTY"]
+                watched_roots = {_strip_fno_root(s) for s in watched}
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
 
+                sub_q = bridge.mgr.subscribe_events() if hasattr(bridge.mgr, "subscribe_events") else None
                 last_sig = ""
-                last_tick_push = 0.0
+                last_snapshot_ts = 0.0
+                last_keepalive_ts = time.time()
                 try:
+                    # Immediate initial snapshot
+                    pos = bridge.get_positions_payload()
+                    acc = bridge.get_accounts_payload()[0]
+                    last_sig = json.dumps(pos, sort_keys=True)
+                    snap = json.dumps({"type": "snapshot", "positions": pos, "account": acc})
+                    self.wfile.write(f"data: {snap}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
                     while True:
+                        ev = None
+                        if sub_q is not None:
+                            try:
+                                ev = sub_q.get(timeout=1.5)
+                            except queue.Empty:
+                                ev = None
+                        else:
+                            time.sleep(1.0)
+
+                        if ev is not None:
+                            etype = ev.get("type")
+                            if etype == "tick":
+                                sym_u = str(ev.get("symbol") or "").upper()
+                                if sym_u not in watched and _strip_fno_root(sym_u) not in watched_roots:
+                                    ev = None
+                            if ev is not None:
+                                eid = ev.get("id")
+                                frame = f"id: {eid}\n" if eid is not None else ""
+                                frame += f"data: {json.dumps(ev)}\n\n"
+                                self.wfile.write(frame.encode("utf-8"))
+                                self.wfile.flush()
+
                         now = time.time()
-                        if now - last_tick_push >= 2.0:
-                            last_tick_push = now
-                            for s in watched:
-                                q = bridge.market_cache.get_quote(s)
-                                if q:
-                                    ev = json.dumps({"type": "tick", **q})
-                                    self.wfile.write(f"data: {ev}\n\n".encode("utf-8"))
-                        pos = bridge.get_positions_payload()
-                        sig = json.dumps(pos, sort_keys=True)
-                        if sig != last_sig:
-                            last_sig = sig
-                            acc = bridge.get_accounts_payload()[0]
-                            snap = json.dumps({"type": "snapshot", "positions": pos, "account": acc})
-                            self.wfile.write(f"data: {snap}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                        time.sleep(1.0)
+                        # Refresh position/account snapshot every 3s (only builds payload from cached ticks)
+                        if (now - last_snapshot_ts) >= 3.0:
+                            last_snapshot_ts = now
+                            pos = bridge.get_positions_payload()
+                            sig = json.dumps(pos, sort_keys=True)
+                            if sig != last_sig:
+                                last_sig = sig
+                                acc = bridge.get_accounts_payload()[0]
+                                snap = json.dumps({"type": "snapshot", "positions": pos, "account": acc})
+                                self.wfile.write(f"data: {snap}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+
+                        if (now - last_keepalive_ts) >= 15.0:
+                            last_keepalive_ts = now
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
+                finally:
+                    if sub_q is not None and hasattr(bridge.mgr, "unsubscribe_events"):
+                        bridge.mgr.unsubscribe_events(sub_q)
 
             def _serve_static(self, url_path: str) -> None:
                 root = os.path.abspath(bridge.static_dir)
@@ -871,8 +1104,9 @@ class LaxmiOpenChartsBridge:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+    host = os.environ.get("LAXMI_OPENCHARTS_HOST", "127.0.0.1")
     port = int(os.environ.get("LAXMI_OPENCHARTS_PORT", "8787"))
     manager = create_standalone_manager()
-    bridge = LaxmiOpenChartsBridge(manager, host="127.0.0.1", port=port)
-    print(f">> [OpenCharts Standalone Bridge (PAPER)] Running at http://127.0.0.1:{port}")
+    bridge = LaxmiOpenChartsBridge(manager, host=host, port=port)
+    print(f">> [OpenCharts Standalone Bridge (PAPER)] Running at http://{host}:{port}")
     bridge.start(blocking=True)

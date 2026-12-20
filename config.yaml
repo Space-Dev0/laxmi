@@ -9,9 +9,9 @@
 # .cache/session_cache.json for 12 hours to avoid repeated OTP logins.
 # ------------------------------------------------------------------------------
 api_settings:
-  api_key: "ZDZJJlh9L2Nrqs/z/mnsQxJGY1+X/EsQRs+sQjhj+Bw="
-  username: "7007504878"
-  password: "Ganpati@421"
+  api_key: ""       # Set via LAXMI_MSTOCK_API_KEY or config.local.yaml
+  username: ""      # Set via LAXMI_MSTOCK_USER or config.local.yaml
+  password: ""      # Set via LAXMI_MSTOCK_PASS or config.local.yaml
 
 # ------------------------------------------------------------------------------
 # CHARTINK AUTHENTICATION SETTINGS
@@ -19,9 +19,9 @@ api_settings:
 # ------------------------------------------------------------------------------
 chartink_auth:
   enabled: true
-  username: "megunjan@gmail.com"
-  password: "Gunjan@421"
-  ci_session: "eyJpdiI6Ik16andIUGh6SUxpdUxPT3RTY1lFbGc9PSIsInZhbHVlIjoidjJpRTIrZlJTSGlubjhIYys2bSttU3NuUWgyaGlyb1lQbGhwbW5jNG92Tkl6NEkvS2pHMzZvNEwzZEplbTBEa3Q4cTBmWVFHK3hZTnJrTnNxOTJZWmJOSk4zTSt2MkEyU0U4TmUwRGtOVi94TGFlMXJaMkxhc2ZSamlKL1Rpc1giLCJtYWMiOiI1YzQyNjkyYmVmNDc1ZDYxOTQ5MDVhNWJjYWQzZjJhOTgzNDAxMWM5Njk0MzIxMTI0NTMzYzFhOGU5NTA0Y2ViIiwidGFnIjoiIn0%3D"
+  username: ""      # Set via LAXMI_CHARTINK_USER or config.local.yaml
+  password: ""      # Set via LAXMI_CHARTINK_PASS or config.local.yaml
+  ci_session: ""    # Set via LAXMI_CHARTINK_SESSION or config.local.yaml
 
 # ==============================================================================
 # MASTER INSTRUCTIONS & DEFAULT SETTINGS
@@ -236,7 +236,7 @@ strategy_1_auto_call:
   lot_scale_min_nifty_adx: 20.0         # Downgrade to 2 lots when NIFTY 5m ADX(14) < 20 (choppy market)
   hedge_enabled: true
   hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Activate OTM-1 mirror hedge on 12.5% loss of ANY side (CE or PE)
-  hedge_trigger_drop_pct: 11.5
+  hedge_trigger_drop_pct: 12.5
   hedge_option_type: "MIRROR"           # OTM-1 PE for CE positions, OTM-1 CE for PE positions
   hedge_otm_depth: 1                    # OTM-1 mirror hedge
   hedge_lots: 1
