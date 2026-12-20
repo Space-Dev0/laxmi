@@ -1614,23 +1614,69 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert ok2 is False and "2/2" in msg2
     assert set(mgr.positions.keys()) == {"S4:SENSEX"}
 
-    # Verify live config.yaml matches Rs. 2,00,000 Balanced Max Return production settings
+    # Verify live config.yaml matches Rs. 2,00,000 10-point Profit & Loss champion settings
     live_cfg = main.load_config()
     assert live_cfg["defaults"]["total_capital_limit"] == 200000.0
-    assert live_cfg["defaults"]["max_losses_per_day"] == 3
+    assert live_cfg["defaults"]["max_lots_per_position"] == 4
+    assert live_cfg["defaults"]["max_capital_loss_pct"] == 20.0
+    assert live_cfg["defaults"]["max_losses_per_day"] == 0
+    assert live_cfg["defaults"]["max_hold_minutes"] == 60
+    assert live_cfg["defaults"]["min_hold_continue_profit_pct"] == 0.0
+    assert live_cfg["defaults"]["profit_lock"] == {
+        "enabled": True,
+        "breakeven_trigger_pct": 12.0,
+        "breakeven_sl_multiplier": 1.02,
+        "peak_trail_trigger_pct": 15.0,
+        "peak_trail_keep_frac": 0.55,
+    }
+    live_scan = live_cfg["defaults"]["scanner"]
+    assert live_scan["pick_fresh_top_n"] == 3
+    assert live_scan["sort_by_pct_change"] is True
+    assert live_scan["snapshot_cache_enabled"] is True
+    assert live_scan["snapshot_cache_start_time"] == "09:15"
+    assert live_scan["snapshot_cache_end_time"] == "15:30"
     live_s1 = live_cfg["strategy_1_auto_call"]
-    assert live_s1["max_open_positions"] == 2
-    assert live_s1["min_entry_atr_pct"] == 0.28
-    assert live_s1["max_total_capital_budget"] == 60000.0
+    assert live_s1["look_top_n"] == 3
+    assert live_s1["sort_by_pct_change"] is True
+    assert live_s1["both_sides_enabled"] is True
+    assert live_s1["trade_mode"] == "BOTH_SIDES_ALPHA"
+    assert live_s1["nifty_regime_filter_enabled"] is True
+    assert live_s1["ce_require_nifty_regime"] is True
+    assert live_s1["pe_require_nifty_regime"] is False
+    assert live_s1["exclude_symbols"] == ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX"]
+    assert live_s1["max_open_positions"] == 4
+    assert live_s1["ce_max_open_positions"] == 2
+    assert live_s1["pe_max_open_positions"] == 2
+    assert live_s1["ce_fresh_entry_cutoff_time"] == "11:00"
+    assert live_s1["exit_tighten_after_minutes"] == 60
+    assert live_s1["hedge_trigger_drop_pct"] == 12.5
+    assert live_s1["hedge_option_type"] == "MIRROR"
+    assert live_s1["apply_max_hold_rule"] is True
+    assert live_cfg["strategy_2_manual_option"]["apply_max_hold_rule"] is True
+    assert live_cfg["strategy_3_hedge_position"]["apply_max_hold_rule"] is True
+    assert live_s1["min_entry_atr_pct"] == 0.25
+    assert live_s1["max_total_capital_budget"] == 200000.0
+    assert live_s1["max_lots_per_position"] == 3
+    assert live_s1["session_square_off_time"] == ""
+    assert live_s1["max_loss_pct"] == 20.0
     assert live_s1["autofit_lots_to_budget"] is True
     live_s4 = live_cfg["strategy_4_afternoon_ratio"]
-    assert live_s4["underlyings"] == ["NIFTY", "BANKNIFTY", "SENSEX"]
-    assert live_s4["lots"] == 6
+    assert live_s4["underlyings"] == ["BANKNIFTY"]
+    assert not live_s4.get("exclusive_groups")
+    assert live_s4["entry_cutoff_time"] == "12:55"
+    assert live_s4["lots"] == 4
+    assert live_s4["max_lots_per_position"] == 4
+    assert live_s4["max_total_capital_budget"] == 200000.0
     assert live_s4["autofit_lots_to_budget"] is True
     assert live_s4["max_open_positions"] == 2
     assert live_s4["max_entries_per_day"] == 1
     assert live_s4["max_total_entries_per_day"] == 2
-    assert live_s4["max_base_range_pct"] == 0.35
+    assert live_s4["max_base_range_pct"] == 0.25
+    assert live_s4["skip_0dte"] is True
+    assert live_s4["max_loss_pct"] == 25.0
+    assert live_s4["sl_mode"] == "NONE"
+    assert live_s4["apply_max_hold_rule"] is True
+    assert live_s4["ema_immediate_if_underwater"] is True
     assert live_s4["bypass_ema_after_l1"] is True
 
 
@@ -1714,5 +1760,705 @@ def test_capital_budget_autofit_and_s4_6lot_single_final_exit(base_cfg, tmp_path
     sell_qtys = [q for sym, side, q, _ in orders if sym == "NIFTY26W25050CE" and side == "SELL"]
     assert sell_qtys == [65, 65, 260]
 
+
+def test_chartink_market_hours_snapshot_cache(tmp_path):
+    from chartink_client import ChartinkClient, IST
+    from datetime import datetime
+
+    snap_dir = tmp_path / "snaps"
+    client = ChartinkClient(
+        ci_session="dummy_cookie",
+        cache_file=str(tmp_path / "session.json"),
+        snapshot_cache_enabled=True,
+        snapshot_cache_dir=str(snap_dir),
+        snapshot_cache_start_time="09:15",
+        snapshot_cache_end_time="15:30",
+    )
+    sample_rows = [{"nsecode": "HAL", "close": 4200}, {"nsecode": "ABB", "close": 7400}]
+
+    # Outside market hours -> skipped
+    early = datetime(2026, 12, 18, 9, 10, tzinfo=IST)
+    late = datetime(2026, 12, 18, 15, 35, tzinfo=IST)
+    assert client.record_scan_snapshot("https://chartink.com/screener/oi-10052048", sample_rows, now=early) is False
+    assert client.record_scan_snapshot("https://chartink.com/screener/oi-10052048", sample_rows, now=late) is False
+
+    # Inside market hours -> persisted
+    live_t = datetime(2026, 12, 18, 10, 15, tzinfo=IST)
+    assert client.record_scan_snapshot("https://chartink.com/screener/oi-10052048", sample_rows, now=live_t) is True
+    loaded = client.get_cached_snapshots("2026-12-18", url="https://chartink.com/screener/oi-10052048")
+    assert len(loaded) == 1
+    assert loaded[0]["symbols"] == ["HAL", "ABB"]
+
+
+def test_s4_exclusive_nifty_sensex_and_25pct_loss_cap(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+
+    # All 3 indices break out simultaneously -> exclusive_groups [["NIFTY", "SENSEX"]] picks NIFTY + BANKNIFTY, skipping SENSEX
+    prices = {
+        "NIFTY26DECFUT": 25030.0,
+        "BANKNIFTY26DECFUT": 60080.0,
+        "SENSEX26DECFUT": 84120.0,
+        "NIFTY26W25050CE": 140.0,
+        "BANKNIFTY26D60100CE": 400.0,
+        "SENSEX26W84100CE": 500.0,
+    }
+    candles_by_tok = {
+        "90001": _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0, center=25000.0),
+        "90002": _s4_base_breakout_candles(direction="CE", base_half_range=40.0, breakout_close=60120.0, center=60000.0),
+        "90004": _s4_base_breakout_candles(direction="CE", base_half_range=50.0, breakout_close=84160.0, center=84000.0),
+    }
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "total_capital_limit": 100000.0,
+        "max_capital_loss_pct": 25.0,
+        "max_losses_per_day": 5,
+    }
+    cfg["strategy_1_auto_call"]["enabled"] = False
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY", "BANKNIFTY", "SENSEX"],
+        "exclusive_groups": [["NIFTY", "SENSEX"]],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 6,  # Must be capped to max_lots_per_position=4
+        "max_lots_per_position": 4,
+        "max_total_capital_budget": 100000.0,
+        "autofit_lots_to_budget": True,
+        "max_open_positions": 2,
+        "max_entries_per_day": 1,
+        "max_total_entries_per_day": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "max_loss_pct": 25.0,
+        "sl_mode": "ROLLING_30M",
+    }
+
+    fk = FakeMConnect(prices, candles_by_token=candles_by_tok)
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_excl.json"))
+    ok, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok is True
+    assert set(mgr.positions.keys()) == {"S4:NIFTY", "S4:BANKNIFTY"}
+    assert mgr.positions["S4:NIFTY"]["lots"] <= 4
+    assert mgr.positions["S4:BANKNIFTY"]["lots"] <= 4
+    assert mgr._current_deployed_capital() <= 100000.0
+
+    # Check SENSEX is blocked by exclusive_groups even if BANKNIFTY has not entered (e.g., only NIFTY entered)
+    cfg_single = dict(cfg)
+    candles_nf_sx_only = {
+        **candles_by_tok,
+        "90002": _s4_base_breakout_candles(direction="CE", base_half_range=40.0, breakout_close=60000.0, center=60000.0),
+    }
+    fk_excl = FakeMConnect(prices, candles_by_token=candles_nf_sx_only)
+    mgr_excl = LaxmiStrategyManager(fk_excl, cfg_single, instrument_csv=csv_path, state_file=str(tmp_path / "s4_excl_only.json"))
+    ok_e, _ = mgr_excl.run_strategy_4_scan(force=True)
+    assert ok_e is True
+    assert set(mgr_excl.positions.keys()) == {"S4:NIFTY"}
+    mgr_excl.exit_position("S4:NIFTY", reason="TEST_CLOSE")
+    ok_sx, msg_sx = mgr_excl.run_strategy_4_scan(force=True)
+    assert ok_sx is False and "exclusive group conflict" in msg_sx
+
+    # Test -25% daily circuit breaker against total_capital_limit (Rs. -25,000 on Rs. 1,00,000)
+    mgr.daily_realized_pnl = -16000.0
+    bn_leg = mgr.positions["S4:BANKNIFTY"]["main_leg"]
+    bn_qty = int(bn_leg["qty"])
+    fk.prices["BANKNIFTY26D60100CE"] = round(float(bn_leg["entry_price"]) - (9500.0 / bn_qty), 2)
+    mgr.evaluate_once()
+    assert mgr.shutdown_triggered is True
+    assert len(mgr.positions) == 0
+
+
+def test_s1_session_square_off_before_s4(sample_csv, base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+    from datetime import datetime
+
+    prices = {"ABB-EQ": 7405.0, "ABB26DECFUT": 7430.0, "ABB26DEC7400CE": 150.0}
+    mc = FakeMConnect(prices)
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {**base_cfg["defaults"], "total_capital_limit": 100000.0, "max_capital_loss_pct": 25.0, "max_losses_per_day": 5}
+    cfg["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "session_square_off_time": "12:14",
+        "max_total_capital_budget": 100000.0,
+    }
+    cfg["strategy_4_afternoon_ratio"] = {"enabled": False}
+    mgr = LaxmiStrategyManager(mc, cfg, instrument_csv=sample_csv, state_file=str(tmp_path / "s1_sess.json"))
+    fut = mgr.catalog.get_current_month_future("ABB")
+    ok, _ = mgr._enter_strategy_1_option("ABB", fut, opt_type="CE")
+    assert ok and "S1:ABB" in mgr.positions
+
+    class FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 18, 12, 14, tzinfo=tz)
+
+    monkeypatch.setattr(eng, "datetime", FakeDT)
+    mgr.evaluate_once()
+    assert "S1:ABB" not in mgr.positions
+    assert mgr._current_deployed_capital() == 0.0
+
+
+def test_natural_s1_release_lets_s4_scale_up_to_4_lots(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    # Add ABB equity/future/CE to the S4 CSV
+    with open(csv_path, "a", encoding="utf-8") as f:
+        f.write(
+            "\n80001,80001,ABB,ABB-EQ,,2026-12-31,0,0.05,1,EQ,NSE,NSE"
+            "\n80002,80002,ABB26DECFUT,ABB,,2026-12-31,0,0.05,125,XX,NFO,NFO"
+            "\n80003,80003,ABB26DEC7400CE,ABB,,2026-12-31,7400,0.05,125,CE,NFO,NFO"
+        )
+
+    prices = {
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7430.0,
+        "ABB26DEC7400CE": 150.0,  # 1L = 18,750; 3L = 56,250 -> leaves 43,750 out of 1,00,000
+        "NIFTY26DECFUT": 25030.0,
+        "BANKNIFTY26DECFUT": 60080.0,
+        "NIFTY26W25050CE": 160.0,  # 1L = 10,400; with 43,750 free -> max autofit = 4L (41,600)
+        "BANKNIFTY26D60100CE": 500.0,  # 1L = 15,000; only 2,150 free while S1 open -> skipped; after S1 exits -> 58,400 free -> 3L (45,000)
+    }
+    candles_by_tok = {
+        "90001": _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0, center=25000.0),
+        "90002": _s4_base_breakout_candles(direction="CE", base_half_range=40.0, breakout_close=60120.0, center=60000.0),
+    }
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {**base_cfg["defaults"], "total_capital_limit": 100000.0, "max_lots_per_position": 4}
+    cfg["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "lots_per_position": 3,
+        "max_lots_per_position": 4,
+        "max_total_capital_budget": 100000.0,
+        "session_square_off_time": "",
+    }
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY", "BANKNIFTY", "SENSEX"],
+        "exclusive_groups": [["NIFTY", "SENSEX"]],
+        "regime_symbol": "NIFTY",
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 4,
+        "max_lots_per_position": 4,
+        "max_total_capital_budget": 100000.0,
+        "autofit_lots_to_budget": True,
+        "max_open_positions": 2,
+        "max_entries_per_day": 1,
+        "max_total_entries_per_day": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+    }
+    fk = FakeMConnect(prices, candles_by_token=candles_by_tok)
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "nat_rel.json"))
+
+    fut = mgr.catalog.get_current_month_future("ABB")
+    ok_s1, _ = mgr._enter_strategy_1_option("ABB", fut, opt_type="CE")
+    assert ok_s1 and mgr.positions["S1:ABB"]["lots"] == 3
+
+    # After 12:15 while S1 is still naturally open: NIFTY fits max 4L from remaining capital; BANKNIFTY waits
+    ok_s4_1, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok_s4_1 is True
+    assert mgr.positions["S4:NIFTY"]["lots"] == 4
+    assert "S4:BANKNIFTY" not in mgr.positions
+
+    # Natural S1 exit releases Rs. 56,250 -> BANKNIFTY enters with max affordable 3L (45,000 <= 58,400)
+    mgr.exit_position("S1:ABB", reason="TRAIL_OR_EMA_EXIT")
+    ok_s4_2, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok_s4_2 is True
+    assert mgr.positions["S4:BANKNIFTY"]["lots"] == 3
+    assert mgr._current_deployed_capital() <= 100000.0
+
+
+def test_strategy_1_excludes_index_symbols_before_top_n(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    with open(csv_path, "a", encoding="utf-8") as f:
+        f.write(
+            "\n80001,80001,ABB,ABB-EQ,,2026-12-31,0,0.05,1,EQ,NSE,NSE"
+            "\n80002,80002,ABB26DECFUT,ABB,,2026-12-31,0,0.05,125,XX,NFO,NFO"
+            "\n80003,80003,ABB26DEC7400CE,ABB,,2026-12-31,7400,0.05,125,CE,NFO,NFO"
+        )
+
+    prices = {
+        "NIFTY26DECFUT": 25030.0,
+        "BANKNIFTY26DECFUT": 60080.0,
+        "NIFTY26W25050CE": 160.0,
+        "BANKNIFTY26D60100CE": 400.0,
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7430.0,
+        "ABB26DEC7400CE": 150.0,
+    }
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {**base_cfg["defaults"], "scanner": {"call_links": ["https://chartink.com/screener/oi-10052048"]}}
+    cfg["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "look_top_n": 2,
+        "exclude_symbols": ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX"],
+        "nifty_regime_filter_enabled": False,
+        "max_open_positions": 2,
+        "lots_per_position": 1,
+    }
+    cfg["strategy_4_afternoon_ratio"] = {"enabled": False}
+
+    fk = FakeMConnect(prices)
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s1_excl_idx.json"))
+    # Mock Chartink returning BANKNIFTY (#1), NIFTY (#2), ABB (#3): with look_top_n=2, filtering indices BEFORE slicing promotes ABB!
+    monkeypatch.setattr(
+        mgr.chartink,
+        "fetch_screener_candidates",
+        lambda url: [{"nsecode": "BANKNIFTY"}, {"nsecode": "NIFTY"}, {"nsecode": "ABB"}],
+    )
+
+    ok, msg = mgr.run_strategy_1_scan(force=True)
+    assert ok is True and "ABB" in msg
+    assert set(mgr.positions.keys()) == {"S1:ABB"}
+    assert "BANKNIFTY" not in mgr.s1_last_scan_candidates
+    assert "NIFTY" not in mgr.s1_last_scan_candidates
+
+    # Direct entry call on an excluded index symbol must also be rejected
+    nf_fut = mgr.catalog.get_current_month_future("NIFTY")
+    ok_nf, msg_nf = mgr._enter_strategy_1_option("NIFTY", nf_fut, opt_type="CE")
+    assert ok_nf is False and "excluded from Strategy 1" in msg_nf
+
+
+def test_strategy4_no_30m_sl_when_sl_mode_none(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    prices = {"NIFTY26DECFUT": 25030.0, "NIFTY26W25050CE": 140.0}
+    cfg = dict(base_cfg)
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY"],
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "max_loss_pct": 25.0,
+        "sl_mode": "NONE",
+    }
+    fk = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25025.0))
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "s4_nosl30m.json"))
+    ok, _ = mgr.run_strategy_4_scan(force=True)
+    assert ok and "S4:NIFTY" in mgr.positions
+    assert mgr.positions["S4:NIFTY"]["s4_sl_nifty_level"] is None
+
+    # Even when 5m close drops below prev 30m Low (24985), sl_mode="NONE" must NOT exit via SL_30M
+    fk.candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25025.0, post_closes=[24980.0])
+    mgr._monitor_strategy_4(mgr.positions["S4:NIFTY"], "12:55", -1000.0)
+    assert "S4:NIFTY" in mgr.positions
+
+
+def test_profit_lock_breakeven_peak_keep_and_s4_underwater_ema_exit(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    prices = {"NIFTY26DECFUT": 25030.0, "NIFTY26W25050CE": 100.0}
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "profit_lock": {
+            "enabled": True,
+            "breakeven_trigger_pct": 12.0,
+            "breakeven_sl_multiplier": 1.02,
+            "peak_trail_trigger_pct": 15.0,
+            "peak_trail_keep_frac": 0.55,
+        },
+    }
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY"],
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "multi_lot_trailing_enabled": True,
+        "profit_target_pct": 60.0,
+        "bypass_ema_after_l1": True,
+        "ema_immediate_if_underwater": True,
+        "exit_after_30m_ema_mode": "H14_OR_L14",
+        "sl_mode": "NONE",
+    }
+
+    # 1. BE +12% -> 1.02x and Peak +18% -> 55% keep trail (100 * (1 + 18*0.55/100) = 109.90)
+    fk1 = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0))
+    mgr1 = LaxmiStrategyManager(fk1, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "pl1.json"))
+    ok1, _ = mgr1.run_strategy_4_scan(force=True)
+    assert ok1
+    epx = mgr1.positions["S4:NIFTY"]["main_leg"]["entry_price"]
+
+    fk1.prices["NIFTY26W25050CE"] = round(epx * 1.12, 2)
+    unr, _ = mgr1._compute_position_mtm(mgr1.positions["S4:NIFTY"])
+    mgr1._monitor_strategy_4(mgr1.positions["S4:NIFTY"], "12:30", unr)
+    assert mgr1.positions["S4:NIFTY"]["runner_sl_price"] == round(epx * 1.02, 2)
+
+    fk1.prices["NIFTY26W25050CE"] = round(epx * 1.18, 2)
+    unr, _ = mgr1._compute_position_mtm(mgr1.positions["S4:NIFTY"])
+    mgr1._monitor_strategy_4(mgr1.positions["S4:NIFTY"], "12:35", unr)
+    expected_sl = round(epx * (1.0 + (18.0 * 0.55) / 100.0), 2)
+    assert mgr1.positions["S4:NIFTY"]["runner_sl_price"] == expected_sl
+
+    # Drop below locked SL -> closes via PROFIT_LOCK_SL cleanly in green!
+    fk1.prices["NIFTY26W25050CE"] = round(expected_sl - 0.5, 2)
+    unr, _ = mgr1._compute_position_mtm(mgr1.positions["S4:NIFTY"])
+    mgr1._monitor_strategy_4(mgr1.positions["S4:NIFTY"], "12:40", unr)
+    assert "S4:NIFTY" not in mgr1.positions
+    assert mgr1.daily_realized_pnl > 0.0
+
+    # 2. Immediate underwater EMA exit (<30m held, option red) closes failing breakout without waiting 30m!
+    fk2 = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25060.0))
+    mgr2 = LaxmiStrategyManager(fk2, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "pl2.json"))
+    ok2, _ = mgr2.run_strategy_4_scan(force=True)
+    assert ok2
+    epx2 = mgr2.positions["S4:NIFTY"]["main_leg"]["entry_price"]
+    mgr2.positions["S4:NIFTY"]["entry_ts"] = time.time() - (10 * 60)  # Only 10m held (< 30m)
+    fk2.prices["NIFTY26W25050CE"] = round(epx2 * 0.92, 2)  # Underwater (-8%)
+    fk2.candles = _s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25060.0, post_closes=[25080.0, 25040.0, 24995.0])
+    unr2, _ = mgr2._compute_position_mtm(mgr2.positions["S4:NIFTY"])
+    mgr2._monitor_strategy_4(mgr2.positions["S4:NIFTY"], "12:40", unr2)
+    assert "S4:NIFTY" not in mgr2.positions
+
+
+def test_strategy1_sorts_chartink_by_pct_change_before_top3(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+    from chartink_client import sort_candidates_by_pct_change
+
+    # Direct helper check: missing per_chg keeps relative order after numeric rows; strings/negatives handled cleanly
+    sample = [
+        {"nsecode": "NO_PCT_1"},
+        {"nsecode": "LOW", "per_chg": -0.06},
+        {"nsecode": "TOP", "per_chg": "4.07%"},
+        {"nsecode": "MID", "per_chg": 2.1},
+        {"nsecode": "NO_PCT_2", "per_chg": None},
+    ]
+    assert [r["nsecode"] for r in sort_candidates_by_pct_change(sample, opt_type="CE")] == [
+        "TOP", "MID", "LOW", "NO_PCT_1", "NO_PCT_2"
+    ]
+    assert [r["nsecode"] for r in sort_candidates_by_pct_change(sample, opt_type="PE")] == [
+        "LOW", "MID", "TOP", "NO_PCT_1", "NO_PCT_2"
+    ]
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    exp = (datetime.now(tz=IST).date() + timedelta(days=20)).strftime("%Y-%m-%d")
+    csv_path = str(tmp_path / "pct_sort.csv")
+    rows = [
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "10,10,POWERINDIA-EQ,POWERINDIA,, , ,0.05,1,EQ,NSE,NSE",
+        f"101,101,POWERINDIA26DECFUT,POWERINDIA,,{exp},0,0.05,25,XX,NFO,NFO",
+        f"102,102,POWERINDIA26DEC32000CE,POWERINDIA,,{exp},32000,0.05,25,CE,NFO,NFO",
+        "20,20,ABB-EQ,ABB,, , ,0.05,1,EQ,NSE,NSE",
+        f"201,201,ABB26DECFUT,ABB,,{exp},0,0.05,125,XX,NFO,NFO",
+        f"202,202,ABB26DEC7400CE,ABB,,{exp},7400,0.05,125,CE,NFO,NFO",
+        "30,30,HAL-EQ,HAL,, , ,0.05,1,EQ,NSE,NSE",
+        f"301,301,HAL26DECFUT,HAL,,{exp},0,0.05,150,XX,NFO,NFO",
+        f"302,302,HAL26DEC5500CE,HAL,,{exp},5500,0.05,150,CE,NFO,NFO",
+        "40,40,SBIN-EQ,SBIN,, , ,0.05,1,EQ,NSE,NSE",
+        f"401,401,SBIN26DECFUT,SBIN,,{exp},0,0.05,750,XX,NFO,NFO",
+        f"402,402,SBIN26DEC1100CE,SBIN,,{exp},1100,0.05,750,CE,NFO,NFO",
+        "50,50,AMBER-EQ,AMBER,, , ,0.05,1,EQ,NSE,NSE",
+        f"501,501,AMBER26DECFUT,AMBER,,{exp},0,0.05,100,XX,NFO,NFO",
+        f"502,502,AMBER26DEC6500PE,AMBER,,{exp},6500,0.05,100,PE,NFO,NFO",
+        "60,60,AXISBANK-EQ,AXISBANK,, , ,0.05,1,EQ,NSE,NSE",
+        f"601,601,AXISBANK26DECFUT,AXISBANK,,{exp},0,0.05,625,XX,NFO,NFO",
+        f"602,602,AXISBANK26DEC1400PE,AXISBANK,,{exp},1400,0.05,625,PE,NFO,NFO",
+        "70,70,BDL-EQ,BDL,, , ,0.05,1,EQ,NSE,NSE",
+        f"701,701,BDL26DECFUT,BDL,,{exp},0,0.05,350,XX,NFO,NFO",
+        f"702,702,BDL26DEC1100PE,BDL,,{exp},1100,0.05,350,PE,NFO,NFO",
+        "80,80,PNBHOUSING-EQ,PNBHOUSING,, , ,0.05,1,EQ,NSE,NSE",
+        f"801,801,PNBHOUSING26DECFUT,PNBHOUSING,,{exp},0,0.05,650,XX,NFO,NFO",
+        f"802,802,PNBHOUSING26DEC1100PE,PNBHOUSING,,{exp},1100,0.05,650,PE,NFO,NFO",
+    ]
+    open(csv_path, "w", encoding="utf-8").write("\n".join(rows))
+
+    prices = {
+        "POWERINDIA-EQ": 32000.0, "POWERINDIA26DECFUT": 32050.0, "POWERINDIA26DEC32000CE": 120.0,
+        "ABB-EQ": 7400.0, "ABB26DECFUT": 7420.0, "ABB26DEC7400CE": 100.0,
+        "HAL-EQ": 5500.0, "HAL26DECFUT": 5510.0, "HAL26DEC5500CE": 90.0,
+        "SBIN-EQ": 1100.0, "SBIN26DECFUT": 1105.0, "SBIN26DEC1100CE": 20.0,
+        "AMBER-EQ": 6500.0, "AMBER26DECFUT": 6510.0, "AMBER26DEC6500PE": 110.0,
+        "AXISBANK-EQ": 1400.0, "AXISBANK26DECFUT": 1402.0, "AXISBANK26DEC1400PE": 25.0,
+        "BDL-EQ": 1100.0, "BDL26DECFUT": 1102.0, "BDL26DEC1100PE": 30.0,
+        "PNBHOUSING-EQ": 1100.0, "PNBHOUSING26DECFUT": 1101.0, "PNBHOUSING26DEC1100PE": 20.0,
+    }
+    cfg_ce = dict(base_cfg)
+    cfg_ce["defaults"] = {
+        **base_cfg["defaults"],
+        "scanner": {
+            "pick_fresh_top_n": 3,
+            "sort_by_pct_change": True,
+            "call_links": ["https://chartink.com/screener/oi-10052048"],
+            "put_links": ["https://chartink.com/screener/adx-1234568202"],
+        },
+    }
+    cfg_ce["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "look_top_n": 3,
+        "sort_by_pct_change": True,
+        "exclude_symbols": ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX"],
+        "nifty_regime_filter_enabled": False,
+        "initial_option_type": "CE",
+        "max_open_positions": 2,
+        "lots_per_position": 1,
+        "max_capital_per_lot": 50000.0,
+    }
+    cfg_ce["strategy_4_afternoon_ratio"] = {"enabled": False}
+
+    # 1. CE: Chartink returns close-desc rows [BANKNIFTY +0.52, POWERINDIA -0.06, ABB +2.10, HAL +3.50, SBIN +4.07]
+    # Expected Top 3 after excluding indices & sorting CE %Chg desc: SBIN (+4.07), HAL (+3.50), ABB (+2.10)
+    mgr_ce = LaxmiStrategyManager(FakeMConnect(prices), cfg_ce, instrument_csv=csv_path, state_file=str(tmp_path / "ce_sort.json"))
+    monkeypatch.setattr(
+        mgr_ce.chartink,
+        "fetch_screener_candidates",
+        lambda url: [
+            {"nsecode": "BANKNIFTY", "per_chg": 0.52, "close": 63909.6},
+            {"nsecode": "POWERINDIA", "per_chg": -0.06, "close": 32000.0},
+            {"nsecode": "ABB", "per_chg": 2.10, "close": 7400.0},
+            {"nsecode": "HAL", "per_chg": 3.50, "close": 5500.0},
+            {"nsecode": "SBIN", "per_chg": 4.07, "close": 1100.0},
+        ],
+    )
+    ok_ce, _ = mgr_ce.run_strategy_1_scan(force=True)
+    assert ok_ce is True
+    assert mgr_ce.s1_last_scan_candidates[:4] == ["SBIN", "HAL", "ABB", "POWERINDIA"]
+    assert set(mgr_ce.positions.keys()) == {"S1:SBIN", "S1:HAL"}
+
+    # 2. PE: Chartink returns close-desc rows [AMBER -0.20, AXISBANK -1.70, BDL -1.99, PNBHOUSING -2.20]
+    # Expected Top 3 after sorting PE %Chg asc (deepest drop first): PNBHOUSING (-2.20), BDL (-1.99), AXISBANK (-1.70)
+    cfg_pe = dict(cfg_ce)
+    cfg_pe["strategy_1_auto_call"] = {**cfg_ce["strategy_1_auto_call"], "initial_option_type": "PE"}
+    mgr_pe = LaxmiStrategyManager(FakeMConnect(prices), cfg_pe, instrument_csv=csv_path, state_file=str(tmp_path / "pe_sort.json"))
+    monkeypatch.setattr(
+        mgr_pe.chartink,
+        "fetch_screener_candidates",
+        lambda url: [
+            {"nsecode": "AMBER", "per_chg": -0.20, "close": 6515.0},
+            {"nsecode": "AXISBANK", "per_chg": -1.70, "close": 1405.4},
+            {"nsecode": "BDL", "per_chg": -1.99, "close": 1114.4},
+            {"nsecode": "PNBHOUSING", "per_chg": -2.20, "close": 1105.0},
+        ],
+    )
+    ok_pe, _ = mgr_pe.run_strategy_1_scan(force=True)
+    assert ok_pe is True
+    assert mgr_pe.s1_last_scan_candidates == ["PNBHOUSING", "BDL", "AXISBANK", "AMBER"]
+    assert set(mgr_pe.positions.keys()) == {"S1:PNBHOUSING", "S1:BDL"}
+
+
+def test_s1_both_sides_smart_regime_ce_only_mirror_hedge_13pct_and_autofit(base_cfg, tmp_path, monkeypatch):
+    """
+    Verify:
+      1. Both-Sides S1 Alpha: CE gated by NIFTY bullish regime, PE allowed even when NIFTY is bullish/neutral.
+      2. Autofit lots in available capital (downscales 3L -> 2L cleanly within remaining budget).
+      3. Mirror OTM-1 hedge activates on 13% loss for ANY side (PE for CE, CE for PE) and updates capital_deployed.
+    """
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    exp = (datetime.now(tz=IST).date() + timedelta(days=20)).strftime("%Y-%m-%d")
+    csv_path = str(tmp_path / "both_alpha.csv")
+    rows = [
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "100,100,NIFTY 50,NIFTY,, , ,0.05,1,EQ,NSE,NSE",
+        f"90001,90001,NIFTY26DECFUT,NIFTY,,{exp},0,0.05,65,XX,NFO,NFO",
+        "10,10,HAL-EQ,HAL,, , ,0.05,1,EQ,NSE,NSE",
+        f"101,101,HAL26DECFUT,HAL,,{exp},0,0.05,150,XX,NFO,NFO",
+        f"102,102,HAL26DEC5500CE,HAL,,{exp},5500,0.05,150,CE,NFO,NFO",
+        f"103,103,HAL26DEC5400PE,HAL,,{exp},5400,0.05,150,PE,NFO,NFO",
+        "20,20,BDL-EQ,BDL,, , ,0.05,1,EQ,NSE,NSE",
+        f"201,201,BDL26DECFUT,BDL,,{exp},0,0.05,100,XX,NFO,NFO",
+        f"202,202,BDL26DEC1100PE,BDL,,{exp},1100,0.05,100,PE,NFO,NFO",
+        f"203,203,BDL26DEC1200CE,BDL,,{exp},1200,0.05,100,CE,NFO,NFO",
+    ]
+    open(csv_path, "w", encoding="utf-8").write("\n".join(rows))
+
+    # Build rising candles (EMA5 > EMA25 -> NIFTY bullish) and bearish candles (EMA5 < EMA25 -> NIFTY bearish)
+    bull_candles = [[f"2026-12-18T09:{15 + i}:00+05:30", 100 + i, 102 + i, 99 + i, 101 + i, 1000] for i in range(40)]
+    bear_candles = [[f"2026-12-18T09:{15 + i}:00+05:30", 150 - i, 151 - i, 148 - i, 149 - i, 1000] for i in range(40)]
+
+    prices = {
+        "NIFTY26DECFUT": 25000.0,
+        "HAL-EQ": 5500.0, "HAL26DECFUT": 5510.0, "HAL26DEC5500CE": 100.0, "HAL26DEC5400PE": 40.0,
+        "BDL-EQ": 1100.0, "BDL26DECFUT": 1102.0, "BDL26DEC1100PE": 100.0, "BDL26DEC1200CE": 35.0,
+    }
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "total_capital_limit": 66000.0,  # HAL 3L = 45,000; leaves 21,000 -> autofits BDL (unit=10,000) to 2L!
+        "scanner": {
+            "pick_fresh_top_n": 3,
+            "sort_by_pct_change": True,
+            "call_links": ["https://chartink.com/call"],
+            "put_links": ["https://chartink.com/put"],
+        },
+    }
+    cfg["strategy_1_auto_call"] = {
+        **base_cfg["strategy_1_auto_call"],
+        "both_sides_enabled": True,
+        "nifty_regime_filter_enabled": True,
+        "ce_require_nifty_regime": True,
+        "pe_require_nifty_regime": False,
+        "look_top_n": 3,
+        "lots_per_position": 3,
+        "max_lots_per_position": 3,
+        "max_open_positions": 4,
+        "ce_max_open_positions": 2,
+        "pe_max_open_positions": 2,
+        "max_capital_per_lot": 25000.0,
+        "max_total_capital_budget": 66000.0,
+        "autofit_lots_to_budget": True,
+        "hedge_enabled": True,
+        "hedge_trigger_drop_pct": 10.0,
+        "hedge_option_type": "MIRROR",
+        "hedge_otm_depth": 1,
+        "rotation_enabled": False,
+        "exit_on_first_rotation": False,
+    }
+    cfg["strategy_4_afternoon_ratio"] = {"enabled": False}
+
+    # 1. Bullish NIFTY -> Both HAL (CE, 3L) AND BDL (PE, autofitted 3L -> 2L to fit 21,000 free!) enter!
+    fk = FakeMConnect(dict(prices), candles_by_token={"90001": bull_candles, "101": bull_candles, "201": bear_candles})
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "both_alpha.json"))
+    monkeypatch.setattr(
+        mgr.chartink,
+        "fetch_screener_candidates",
+        lambda url: [{"nsecode": "HAL", "per_chg": 2.1}] if "call" in url else [{"nsecode": "BDL", "per_chg": -2.0}],
+    )
+    ok, _ = mgr.run_strategy_1_scan(force=True)
+    assert ok is True
+    assert set(mgr.positions.keys()) == {"S1:HAL", "S1:BDL"}
+    assert mgr.positions["S1:HAL"]["main_leg"]["opt_type"] == "CE" and mgr.positions["S1:HAL"]["lots"] == 3
+    assert mgr.positions["S1:BDL"]["main_leg"]["opt_type"] == "PE" and mgr.positions["S1:BDL"]["lots"] == 2
+
+    # 2. Bump budget so 10% mirror hedge has room and trigger -10% loss on PE -> buys OTM1 CE mirror hedge!
+    mgr.defaults["total_capital_limit"] = 120000.0
+    mgr.s1_cfg["max_total_capital_budget"] = 120000.0
+    epx_bdl = mgr.positions["S1:BDL"]["main_leg"]["entry_price"]
+    cap_before = mgr.positions["S1:BDL"]["capital_deployed"]
+    mgr.positions["S1:BDL"]["main_leg"]["last_ltp"] = round(epx_bdl * 0.90, 2)  # exact -10% drop
+    mgr._monitor_strategy_1(mgr.positions["S1:BDL"], -10.0)
+    assert mgr.positions["S1:BDL"]["hedge_leg"] is not None
+    assert mgr.positions["S1:BDL"]["hedge_leg"]["opt_type"] == "CE"
+    assert mgr.positions["S1:BDL"]["capital_deployed"] > cap_before
+
+    # 3. Bearish NIFTY -> counter-trend CE is blocked, while PE still runs cleanly!
+    fk2 = FakeMConnect(dict(prices), candles_by_token={"90001": bear_candles, "101": bull_candles, "201": bear_candles})
+    mgr2 = LaxmiStrategyManager(fk2, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "bear_gate.json"))
+    monkeypatch.setattr(
+        mgr2.chartink,
+        "fetch_screener_candidates",
+        lambda url: [{"nsecode": "HAL", "per_chg": 2.1}] if "call" in url else [{"nsecode": "BDL", "per_chg": -2.0}],
+    )
+    ok2, _ = mgr2.run_strategy_1_scan(force=True)
+    assert ok2 is True
+    assert set(mgr2.positions.keys()) == {"S1:BDL"}  # HAL CE blocked by bearish NIFTY regime!
+
+
+def test_all_strategies_60m_negative_mtm_exit_and_15pct_shutdown_no_loss_count_cap(base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
+    csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    prices = {
+        "NIFTY26DECFUT": 25030.0,
+        "NIFTY26W25050CE": 140.0,
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7430.0,
+        "ABB26DEC7400CE": 150.0,
+    }
+    cfg = dict(base_cfg)
+    cfg["defaults"] = {
+        **base_cfg["defaults"],
+        "total_capital_limit": 200000.0,
+        "max_capital_loss_pct": 15.0,
+        "shutdown_on_max_capital_loss": True,
+        "max_losses_per_day": 0,  # Disabled count-based loss limit
+        "max_hold_minutes": 60,
+        "min_hold_continue_profit_pct": 0.0,
+    }
+    cfg["strategy_1_auto_call"] = {**base_cfg["strategy_1_auto_call"], "apply_max_hold_rule": True}
+    cfg["strategy_2_manual_option"] = {"enabled": True, "apply_max_hold_rule": True}
+    cfg["strategy_3_hedge_position"] = {"enabled": True, "apply_max_hold_rule": True}
+    cfg["strategy_4_afternoon_ratio"] = {
+        "enabled": True,
+        "underlyings": ["NIFTY"],
+        "entry_start_time": "00:00",
+        "entry_cutoff_time": "23:59",
+        "exit_time": "23:59",
+        "strike_mode": "ATM",
+        "lots": 2,
+        "max_base_range_pct": 0.35,
+        "min_bars_in_30m": 4,
+        "multi_lot_trailing_enabled": False,
+        "apply_max_hold_rule": True,
+        "sl_mode": "NONE",
+    }
+
+    fk = FakeMConnect(dict(prices), candles=_s4_base_breakout_candles(direction="CE", base_half_range=15.0, breakout_close=25030.0))
+    mgr = LaxmiStrategyManager(fk, cfg, instrument_csv=csv_path, state_file=str(tmp_path / "all_60m_15pct.json"))
+
+    # 1. Verify 5 consecutive losses (<15% capital = -30,000) do NOT halt trading when max_losses_per_day == 0
+    for idx in range(5):
+        mgr._record_closed_trade_pnl(-1000.0, context=f"LOSS_{idx}")
+    assert mgr.daily_losses_count == 5
+    can_open, _ = mgr._can_open_new_trade()
+    assert can_open is True and mgr.daily_loss_cap_reached is False
+
+    # 2. Verify MTM < 0% at >= 60 min closes S1, S2, S3, and S4 uniformly; MTM >= 0% stays open!
+    old_ts = time.time() - (61 * 60)
+    mgr.positions["S2:ABB"] = {
+        "id": "S2:ABB", "strategy": "S2", "symbol": "ABB", "fut_token": 58879,
+        "lots": 1, "capital_deployed": 10000.0, "realized_pnl": 0.0, "entry_ts": old_ts,
+        "main_leg": {"exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05, "opt_type": "CE", "side": "BUY", "qty": 125, "entry_price": 150.0, "last_ltp": 149.0},
+    }
+    mgr.positions["S3:ABB"] = {
+        "id": "S3:ABB", "strategy": "S3", "symbol": "ABB", "fut_token": 58879,
+        "lots": 1, "capital_deployed": 10000.0, "realized_pnl": 0.0, "entry_ts": old_ts,
+        "hedge_leg": {"exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05, "opt_type": "CE", "side": "BUY", "qty": 125, "entry_price": 150.0, "last_ltp": 150.0},
+        "future_leg": {"exchange": "NFO", "tradingsymbol": "ABB26DECFUT", "token": 58879, "tick_size": 0.05, "side": "BUY", "qty": 125, "entry_price": 7450.0, "last_ltp": 7430.0},
+    }
+    mgr.positions["S4:NIFTY"] = {
+        "id": "S4:NIFTY", "strategy": "S4", "symbol": "NIFTY", "fut_token": 90001, "opt_type": "CE",
+        "lots": 2, "lot_size": 65, "multi_lot_stage": 0, "capital_deployed": 18200.0, "realized_pnl": 0.0, "entry_ts": old_ts,
+        "main_leg": {"exchange": "NFO", "tradingsymbol": "NIFTY26W25050CE", "token": 91001, "tick_size": 0.05, "opt_type": "CE", "side": "BUY", "qty": 130, "entry_price": 145.0, "last_ltp": 140.0},
+    }
+    # Slightly positive MTM (+1%) on S1 stays open at 61 min!
+    mgr.positions["S1:KEEP"] = {
+        "id": "S1:KEEP", "strategy": "S1", "symbol": "ABB", "fut_token": 58879, "opt_type": "CE",
+        "lots": 1, "lot_size": 125, "multi_lot_stage": 0, "capital_deployed": 18500.0, "realized_pnl": 0.0, "entry_ts": old_ts,
+        "main_leg": {"exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05, "opt_type": "CE", "side": "BUY", "qty": 125, "entry_price": 148.0, "last_ltp": 150.0},
+    }
+    assert mgr._check_max_hold_exit(mgr.positions["S1:KEEP"], 1.0) is False
+    assert "S1:KEEP" in mgr.positions
+    mgr._monitor_strategy_2(mgr.positions["S2:ABB"], -0.8)
+    mgr._monitor_strategy_3(mgr.positions["S3:ABB"], -1.5)
+    mgr._monitor_strategy_4(mgr.positions["S4:NIFTY"], "13:30", -650.0)
+    assert "S2:ABB" not in mgr.positions
+    assert "S3:ABB" not in mgr.positions
+    assert "S4:NIFTY" not in mgr.positions
+
+    # 3. Verify 15% pool loss (-30,000 on 200,000) triggers full shutdown!
+    mgr.peak_capital_deployed = 50000.0
+    mgr.daily_realized_pnl = -31000.0
+    mgr.evaluate_once()
+    assert mgr.shutdown_triggered is True
+    assert "S1:KEEP" not in mgr.positions
 
 

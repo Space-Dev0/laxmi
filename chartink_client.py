@@ -15,10 +15,12 @@ Handles:
 import os
 import re
 import json
+import math
 import time
 import html
 import logging
 import urllib.parse
+from datetime import datetime
 from zoneinfo import ZoneInfo
 import requests
 from urllib3.util import Retry
@@ -40,17 +42,73 @@ PREMIUM_RESTRICTION_STRINGS = [
 ]
 
 
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def parse_pct_change(item) -> float | None:
+    """Safely extract numeric %Change (`per_chg`) from a Chartink scan row."""
+    if not isinstance(item, dict):
+        return None
+    for key in ("per_chg", "pct_change", "change_pct"):
+        raw = item.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            text = str(raw).strip().rstrip("%").replace(",", "").strip()
+            if not text:
+                continue
+            val = float(text)
+            if math.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def sort_candidates_by_pct_change(candidates, opt_type: str = "CE"):
+    """Sort Chartink candidates by `%Change` (`per_chg`) for CE (desc) or PE (asc).
+
+    Chartink API rows default to descending price (`close`), not `%Change`.
+    Items without numeric `%Change` keep their original relative order after scored items.
+    """
+    is_pe = str(opt_type or "CE").strip().upper() == "PE"
+
+    def _sort_key(pair):
+        idx, item = pair
+        pct = parse_pct_change(item)
+        if pct is None:
+            return (1, 0.0, idx)
+        return (0, pct if is_pe else -pct, idx)
+
+    return [item for _, item in sorted(enumerate(candidates or []), key=_sort_key)]
+
+
 class ChartinkClient:
     """
     Unified HTTP client for Chartink web screeners with authentication and session caching.
     """
 
     CACHE_FILE = ".cache/chartink_session.json"
+    SNAPSHOT_CACHE_DIR = ".cache/chartink_snapshots"
 
-    def __init__(self, username="megunjan@gmail.com", password="Gunjan@421", ci_session=None, cache_file=None):
+    def __init__(
+        self,
+        username="megunjan@gmail.com",
+        password="Gunjan@421",
+        ci_session=None,
+        cache_file=None,
+        snapshot_cache_enabled=True,
+        snapshot_cache_dir=None,
+        snapshot_cache_start_time="09:15",
+        snapshot_cache_end_time="15:30",
+    ):
         self.username = str(username or "megunjan@gmail.com").strip()
         self.password = str(password or "Gunjan@421").strip()
         self.cache_file = cache_file or self.CACHE_FILE
+        self.snapshot_cache_enabled = bool(snapshot_cache_enabled)
+        self.snapshot_cache_dir = str(snapshot_cache_dir or self.SNAPSHOT_CACHE_DIR)
+        self.snapshot_cache_start_time = str(snapshot_cache_start_time or "09:15").strip()
+        self.snapshot_cache_end_time = str(snapshot_cache_end_time or "15:30").strip()
 
         self.http_session = requests.Session()
         retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
@@ -83,6 +141,98 @@ class ChartinkClient:
             self.http_session.cookies.set("ci_session", val, domain="chartink.com")
             self.save_cached_session()
             log.info("[CHARTINK] Updated ci_session cookie from configuration.")
+
+    def configure_snapshot_cache(
+        self,
+        enabled=True,
+        cache_dir=None,
+        start_time="09:15",
+        end_time="15:30",
+    ):
+        """Configure market-hours Chartink scan snapshot persistence."""
+        self.snapshot_cache_enabled = bool(enabled)
+        if cache_dir:
+            self.snapshot_cache_dir = str(cache_dir)
+        if start_time:
+            self.snapshot_cache_start_time = str(start_time).strip()
+        if end_time:
+            self.snapshot_cache_end_time = str(end_time).strip()
+
+    def _is_within_snapshot_window(self, now=None):
+        cur = now or datetime.now(tz=IST)
+        hm = cur.strftime("%H:%M")
+        return self.snapshot_cache_start_time <= hm <= self.snapshot_cache_end_time
+
+    def record_scan_snapshot(self, url, stocks, now=None):
+        """Persist a live Chartink screener scan snapshot during market hours (09:15-15:30 IST)."""
+        if not self.snapshot_cache_enabled:
+            return False
+        cur = now or datetime.now(tz=IST)
+        if not self._is_within_snapshot_window(cur):
+            return False
+
+        try:
+            os.makedirs(self.snapshot_cache_dir, exist_ok=True)
+            date_str = cur.strftime("%Y-%m-%d")
+            ts_str = cur.strftime("%H:%M:%S")
+            symbols = [
+                str(item.get("nsecode", "")).strip().upper()
+                for item in (stocks or [])
+                if str(item.get("nsecode", "")).strip()
+            ]
+            entry = {
+                "date": date_str,
+                "time": ts_str,
+                "epoch": int(cur.timestamp()),
+                "url": str(url),
+                "symbols": symbols,
+                "data": list(stocks or []),
+            }
+            day_jsonl = os.path.join(self.snapshot_cache_dir, f"{date_str}.jsonl")
+            with open(day_jsonl, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+
+            latest_path = os.path.join(self.snapshot_cache_dir, f"{date_str}_latest.json")
+            latest_map = {}
+            if os.path.exists(latest_path):
+                try:
+                    with open(latest_path, "r", encoding="utf-8") as f:
+                        latest_map = json.load(f) or {}
+                except Exception:
+                    latest_map = {}
+            latest_map[str(url)] = {
+                "time": ts_str,
+                "epoch": entry["epoch"],
+                "symbols": symbols,
+                "count": len(symbols),
+            }
+            with open(latest_path, "w", encoding="utf-8") as f:
+                json.dump(latest_map, f, indent=2)
+            return True
+        except Exception as e:
+            log.warning(f"[CHARTINK] Failed saving market-hours snapshot cache: {e}")
+            return False
+
+    def get_cached_snapshots(self, date_str=None, url=None):
+        """Load recorded market-hours snapshots for a given YYYY-MM-DD (defaults to today)."""
+        target_date = str(date_str or datetime.now(tz=IST).strftime("%Y-%m-%d")).strip()
+        day_jsonl = os.path.join(self.snapshot_cache_dir, f"{target_date}.jsonl")
+        if not os.path.exists(day_jsonl):
+            return []
+        records = []
+        try:
+            with open(day_jsonl, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if url and rec.get("url") != str(url):
+                        continue
+                    records.append(rec)
+        except Exception as e:
+            log.warning(f"[CHARTINK] Failed reading snapshot cache {day_jsonl}: {e}")
+        return records
 
     def load_cached_session(self):
         """Loads session cookies from .cache/chartink_session.json."""
@@ -199,11 +349,12 @@ class ChartinkClient:
             log.warning(f"[CHARTINK] Error during login attempt: {e}")
             return False
 
-    def fetch_screener_candidates(self, url, max_attempts=3):
+    def fetch_screener_candidates(self, url, max_attempts=3, sort_opt_type=None):
         """
         Universal Chartink web scraper.
         Extracts dynamic CSRF token & atlas_query from the screener page,
         submits to /screener/process, and filters out non-stock premium restriction rows.
+        When `sort_opt_type` is 'CE' or 'PE', sorts results by `%Change` (CE desc / PE asc).
         """
         if not url:
             return []
@@ -274,6 +425,10 @@ class ChartinkClient:
                             "Please ensure your Chartink ci_session cookie is set in .cache/chartink_session.json or config.yaml."
                         )
 
+                    if sort_opt_type:
+                        clean_stocks = sort_candidates_by_pct_change(clean_stocks, opt_type=sort_opt_type)
+
+                    self.record_scan_snapshot(url, clean_stocks)
                     log.info(f"[CHARTINK] Scanned {url}: found {len(clean_stocks)} valid candidate(s).")
                     return clean_stocks
                 else:
@@ -302,25 +457,44 @@ _GLOBAL_CHARTINK_CLIENT = None
 
 def get_chartink_client(config=None):
     """
-    Returns the singleton ChartinkClient instance, configuring it from `chartink_auth` in config if provided.
+    Returns the singleton ChartinkClient instance, configuring it from `chartink_auth`
+    and `defaults.scanner` snapshot-cache settings in config if provided.
     """
     global _GLOBAL_CHARTINK_CLIENT
+    auth_cfg = {}
+    scanner_cfg = {}
+    if config and isinstance(config, dict):
+        auth_cfg = config.get("chartink_auth", {}) or {}
+        scanner_cfg = (config.get("defaults", {}) or {}).get("scanner", {}) or {}
+
+    snap_enabled = bool(scanner_cfg.get("snapshot_cache_enabled", True))
+    snap_dir = scanner_cfg.get("snapshot_cache_dir", ChartinkClient.SNAPSHOT_CACHE_DIR)
+    snap_start = scanner_cfg.get("snapshot_cache_start_time", "09:15")
+    snap_end = scanner_cfg.get("snapshot_cache_end_time", "15:30")
+
     if _GLOBAL_CHARTINK_CLIENT is None:
-        auth_cfg = {}
-        if config and isinstance(config, dict):
-            auth_cfg = config.get("chartink_auth", {})
         username = auth_cfg.get("username", "megunjan@gmail.com")
         password = auth_cfg.get("password", "Gunjan@421")
         ci_session = auth_cfg.get("ci_session") or auth_cfg.get("session_cookie")
         _GLOBAL_CHARTINK_CLIENT = ChartinkClient(
             username=username,
             password=password,
-            ci_session=ci_session
+            ci_session=ci_session,
+            snapshot_cache_enabled=snap_enabled,
+            snapshot_cache_dir=snap_dir,
+            snapshot_cache_start_time=snap_start,
+            snapshot_cache_end_time=snap_end,
         )
     elif config and isinstance(config, dict):
-        auth_cfg = config.get("chartink_auth", {})
         ci_session = auth_cfg.get("ci_session") or auth_cfg.get("session_cookie")
         if ci_session and str(ci_session).strip():
             _GLOBAL_CHARTINK_CLIENT.set_ci_session(str(ci_session).strip())
+        if scanner_cfg:
+            _GLOBAL_CHARTINK_CLIENT.configure_snapshot_cache(
+                enabled=snap_enabled,
+                cache_dir=snap_dir,
+                start_time=snap_start,
+                end_time=snap_end,
+            )
 
     return _GLOBAL_CHARTINK_CLIENT
