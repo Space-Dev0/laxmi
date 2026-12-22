@@ -21,10 +21,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class AppTab(val label: String) {
-    DASHBOARD("Dashboard"),
+    DASHBOARD("Home"),
     CHARTS("Charts"),
-    INPUTS("Strategies"),
-    ALERTS("Alerts & Server"),
+    INPUTS("Config"),
+    ALERTS("Alerts"),
 }
 
 data class LaxmiUiState(

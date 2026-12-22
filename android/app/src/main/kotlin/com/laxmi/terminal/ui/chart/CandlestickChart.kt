@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -187,6 +188,21 @@ fun CandlestickChart(
 
         Spacer(Modifier.height(4.dp))
 
+        val density = LocalDensity.current
+        val axisSampleW = remember(density.fontScale, density.density) {
+            textMeasurer.measure(
+                text = "999999.99",
+                style = TextStyle(fontSize = 9.sp, fontFamily = FontFamily.Monospace),
+            ).size.width.toFloat()
+        }
+        val adxSampleW = remember(density.fontScale, density.density) {
+            textMeasurer.measure(
+                text = "ADX100",
+                style = TextStyle(fontSize = 9.sp, fontFamily = FontFamily.Monospace),
+            ).size.width.toFloat()
+        }
+        val dynamicRightAxisW = max(126f, max(axisSampleW, adxSampleW) + 16f)
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -202,10 +218,10 @@ fun CandlestickChart(
                         scrollOffset = (scrollOffset + deltaBars).coerceIn(0f, max(0f, total - visibleCount))
                     }
                 }
-                .pointerInput(startIdx, endIdx) {
+                .pointerInput(startIdx, endIdx, dynamicRightAxisW) {
                     detectTapGestures { offset ->
                         if (endIdx <= startIdx) return@detectTapGestures
-                        val plotW = max(1f, size.width - 130f)
+                        val plotW = max(1f, size.width - dynamicRightAxisW)
                         val frac = (offset.x / plotW).coerceIn(0f, 1f)
                         val bar = startIdx + (frac * (endIdx - startIdx - 1)).roundToInt()
                         selectedIdx = if (selectedIdx == bar) -1 else bar
@@ -213,13 +229,17 @@ fun CandlestickChart(
                 },
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val rightAxisW = 126f
+                val rightAxisW = dynamicRightAxisW
                 chartWidthPx = max(1f, size.width - rightAxisW)
                 if (endIdx <= startIdx) return@Canvas
 
                 val plotW = max(10f, size.width - rightAxisW)
                 val showSub = visibility.showAdxAtr && ind.adx14.isNotEmpty()
-                val priceH = if (showSub) size.height * 0.72f else size.height - 18f
+                val axisLabelH = textMeasurer.measure(
+                    text = "0",
+                    style = TextStyle(fontSize = 9.sp, fontFamily = FontFamily.Monospace),
+                ).size.height.toFloat()
+                val priceH = if (showSub) size.height * 0.70f else size.height - 18f
                 val subTop = priceH + 14f
                 val subH = if (showSub) max(32f, size.height - subTop - 8f) else 0f
 
@@ -257,11 +277,16 @@ fun CandlestickChart(
                 val bodyW = (stepX * 0.62f).coerceIn(2f, 18f)
 
                 // Horizontal price grid + axis labels
+                var lastPriceLabelBottom = -Float.MAX_VALUE
                 for (g in 0..4) {
                     val y = 6f + (priceH - 12f) * (g / 4f)
                     val pVal = maxP - rangeP * (g / 4.0)
                     drawLine(GridLine, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
-                    drawAxisLabel(textMeasurer, fmt(pVal), plotW + 6f, y - 7f, Color(0xFF9CA3AF))
+                    val labelY = (y - axisLabelH / 2f).coerceIn(0f, max(0f, priceH - axisLabelH - 2f))
+                    if (labelY >= lastPriceLabelBottom + 2f) {
+                        drawAxisLabel(textMeasurer, fmt(pVal), plotW + 6f, labelY, Color(0xFF9CA3AF))
+                        lastPriceLabelBottom = labelY + axisLabelH
+                    }
                 }
 
                 // Candles
@@ -355,7 +380,13 @@ fun CandlestickChart(
                         strokeWidth = 1f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)),
                     )
-                    drawAxisLabel(textMeasurer, "ADX40", plotW + 6f, adx40Y - 7f, Color(0xFF9CA3AF))
+                    drawAxisLabel(
+                        textMeasurer,
+                        "ADX40",
+                        plotW + 6f,
+                        (adx40Y - axisLabelH / 2f).coerceIn(subTop, max(subTop, size.height - axisLabelH)),
+                        Color(0xFF9CA3AF),
+                    )
                     drawSeriesLine(ind.adx14, startIdx, endIdx, stepX, ::adxToY, AdxColor, 1.8f)
                     drawSeriesLine(ind.atr14Pct, startIdx, endIdx, stepX, ::atrToY, AtrColor, 1.5f)
                 }

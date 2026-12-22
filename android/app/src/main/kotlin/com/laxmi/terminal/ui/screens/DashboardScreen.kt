@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -36,9 +38,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.laxmi.terminal.ui.LaxmiUiState
 import com.laxmi.terminal.ui.LaxmiViewModel
@@ -56,6 +61,7 @@ fun DashboardScreen(
     modifier: Modifier = Modifier,
 ) {
     val health = state.health
+    val isLargeFont = LocalDensity.current.fontScale >= 1.35f
     var scripInput by remember { mutableStateOf("") }
     var lotsInput by remember { mutableStateOf("") }
     var confirmExitAll by remember { mutableStateOf(false) }
@@ -76,22 +82,21 @@ fun DashboardScreen(
                     colors = CardDefaults.cardColors(containerColor = Amber.copy(alpha = 0.16f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("mStock Session Needs Daily OTP", fontWeight = FontWeight.Bold, color = Amber)
-                            Text(
-                                "Submit OTP from here to connect live quotes & WebSocket ticker.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Button(onClick = { showOtpDialog = true }) {
-                            Text("Enter OTP")
+                        Text("mStock Session Needs Daily OTP", fontWeight = FontWeight.Bold, color = Amber)
+                        Text(
+                            "Submit OTP from here to connect live quotes & WebSocket ticker.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Button(onClick = { showOtpDialog = true }) {
+                                Text("Enter OTP", maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
@@ -107,71 +112,82 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            val isLive = health?.mode == "LIVE"
-                            FilterChip(
-                                selected = true,
-                                onClick = { vm.setPaperMode(isLive) },
-                                enabled = !state.isBusy,
-                                label = { Text(health?.mode ?: "OFFLINE") },
-                            )
-                            val reg = health?.s1NiftyRegime
-                            val regLabel = reg?.optType ?: "—"
-                            Text(
-                                text = "NIFTY 5m: $regLabel" + (reg?.emaFast?.let { f ->
-                                    reg.emaSlow?.let { s -> " ($f / $s)" } ?: ""
-                                } ?: ""),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = when (regLabel) {
-                                    "CE" -> Green
-                                    "PE" -> Red
-                                    else -> Amber
-                                },
-                            )
-                        }
+                        val isLive = health?.mode == "LIVE"
+                        FilterChip(
+                            selected = true,
+                            onClick = { vm.setPaperMode(isLive) },
+                            enabled = !state.isBusy,
+                            label = { Text(health?.mode ?: "OFFLINE", maxLines = 1, softWrap = false) },
+                        )
                         Text(
                             text = if (state.isConnected) "● LIVE" else "○ OFFLINE",
                             color = if (state.isConnected) Green else Red,
                             style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
+                    val reg = health?.s1NiftyRegime
+                    val regLabel = reg?.optType ?: "—"
+                    Text(
+                        text = "NIFTY 5m: $regLabel" + (reg?.emaFast?.let { f ->
+                            reg.emaSlow?.let { s -> " ($f / $s)" } ?: ""
+                        } ?: ""),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = when (regLabel) {
+                            "CE" -> Green
+                            "PE" -> Red
+                            else -> Amber
+                        },
+                    )
 
                     val netPnl = health?.netDayPnl ?: 0.0
                     val realized = health?.dailyRealizedPnl ?: 0.0
                     val unrealized = health?.unrealizedPnl ?: 0.0
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column {
+                    val losses = health?.dailyLossesCount ?: 0
+                    val maxLosses = health?.maxLossesPerDay ?: 3
+                    val netPnlText = "₹${if (netPnl >= 0) "+" else ""}${String.format(Locale.US, "%.2f", netPnl)}"
+                    val realizedText = "Realized: ₹${String.format(Locale.US, "%+.2f", realized)}"
+                    val mtmText = "MTM: ₹${String.format(Locale.US, "%+.2f", unrealized)}"
+                    val lossesText = "Losses: $losses/${if (maxLosses > 0) maxLosses else "∞"}" +
+                        if (health?.dailyLossCapReached == true) " [HALTED]" else ""
+                    val lossesColor = if (health?.dailyLossCapReached == true) Red else MaterialTheme.colorScheme.onSurfaceVariant
+
+                    if (isLargeFont) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("Net Day P&L", style = MaterialTheme.typography.labelSmall)
                             Text(
-                                text = "₹${if (netPnl >= 0) "+" else ""}${String.format(Locale.US, "%.2f", netPnl)}",
+                                text = netPnlText,
                                 color = if (netPnl >= 0) Green else Red,
                                 style = MaterialTheme.typography.titleLarge,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
                             )
+                            Text(realizedText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                            Text(mtmText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                            Text(lossesText, style = MaterialTheme.typography.labelSmall, color = lossesColor)
                         }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                "Realized: ₹${String.format(Locale.US, "%+.2f", realized)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                            Text(
-                                "MTM: ₹${String.format(Locale.US, "%+.2f", unrealized)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                            val losses = health?.dailyLossesCount ?: 0
-                            val maxLosses = health?.maxLossesPerDay ?: 3
-                            Text(
-                                "Losses: $losses/${if (maxLosses > 0) maxLosses else "∞"}" +
-                                    if (health?.dailyLossCapReached == true) " [HALTED]" else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (health?.dailyLossCapReached == true) Red else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column {
+                                Text("Net Day P&L", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = netPnlText,
+                                    color = if (netPnl >= 0) Green else Red,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(realizedText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                Text(mtmText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                Text(lossesText, style = MaterialTheme.typography.labelSmall, color = lossesColor)
+                            }
                         }
                     }
 
@@ -181,7 +197,12 @@ fun DashboardScreen(
                             enabled = !state.isBusy,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text(if (health?.paused == true) "Resume Bot" else "Pause Bot")
+                            Text(
+                                if (health?.paused == true) "Resume Bot" else "Pause Bot",
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         Button(
                             onClick = { confirmExitAll = true },
@@ -189,7 +210,12 @@ fun DashboardScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = Red),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Exit All (${health?.openCount ?: 0})")
+                            Text(
+                                "Exit All (${health?.openCount ?: 0})",
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -200,14 +226,19 @@ fun DashboardScreen(
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("Strategy Selection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Strategy Selection",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
                         OutlinedButton(onClick = { vm.scanNow() }, enabled = !state.isBusy) {
-                            Text("Scan S1 Now")
+                            Text("Scan S1 Now", maxLines = 1, softWrap = false)
                         }
                     }
                     listOf(
@@ -221,7 +252,11 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(desc, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            Text(
+                                desc,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            )
                             Switch(
                                 checked = enabled,
                                 onCheckedChange = { vm.toggleStrategy(sid, it) },
@@ -267,21 +302,35 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = scripInput,
-                            onValueChange = { scripInput = it.uppercase() },
-                            label = { Text("Scrip (e.g. ABB, HAL)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1.6f),
-                        )
-                        OutlinedTextField(
-                            value = lotsInput,
-                            onValueChange = { lotsInput = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Lots") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(0.8f),
-                        )
+                        Column(modifier = Modifier.weight(1.6f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Scrip (e.g. ABB, HAL)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = scripInput,
+                                onValueChange = { scripInput = it.uppercase() },
+                                placeholder = { Text("ABB") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(0.8f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Lots",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = lotsInput,
+                                onValueChange = { lotsInput = it.filter { ch -> ch.isDigit() } },
+                                placeholder = { Text("Auto") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                     val lotsVal = lotsInput.toIntOrNull()
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -290,25 +339,40 @@ fun DashboardScreen(
                             enabled = !state.isBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = Green),
                             modifier = Modifier.weight(1f),
-                        ) { Text("S2 Call") }
+                        ) { Text("S2 Call", textAlign = TextAlign.Center, maxLines = 1) }
                         Button(
                             onClick = { vm.launchStrategyInput("buy_put", scripInput, lotsVal) },
                             enabled = !state.isBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = Red),
                             modifier = Modifier.weight(1f),
-                        ) { Text("S2 Put") }
+                        ) { Text("S2 Put", textAlign = TextAlign.Center, maxLines = 1) }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { vm.launchStrategyInput("long", scripInput, lotsVal) },
-                            enabled = !state.isBusy,
-                            modifier = Modifier.weight(1f),
-                        ) { Text("S3 Long Hedge+Fut") }
-                        OutlinedButton(
-                            onClick = { vm.launchStrategyInput("short", scripInput, lotsVal) },
-                            enabled = !state.isBusy,
-                            modifier = Modifier.weight(1f),
-                        ) { Text("S3 Short Hedge+Fut") }
+                    if (isLargeFont) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { vm.launchStrategyInput("long", scripInput, lotsVal) },
+                                enabled = !state.isBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("S3 Long Hedge+Fut", textAlign = TextAlign.Center) }
+                            OutlinedButton(
+                                onClick = { vm.launchStrategyInput("short", scripInput, lotsVal) },
+                                enabled = !state.isBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("S3 Short Hedge+Fut", textAlign = TextAlign.Center) }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { vm.launchStrategyInput("long", scripInput, lotsVal) },
+                                enabled = !state.isBusy,
+                                modifier = Modifier.weight(1f),
+                            ) { Text("S3 Long Hedge+Fut", textAlign = TextAlign.Center) }
+                            OutlinedButton(
+                                onClick = { vm.launchStrategyInput("short", scripInput, lotsVal) },
+                                enabled = !state.isBusy,
+                                modifier = Modifier.weight(1f),
+                            ) { Text("S3 Short Hedge+Fut", textAlign = TextAlign.Center) }
+                        }
                     }
                 }
             }
@@ -343,10 +407,10 @@ fun DashboardScreen(
                         .clickable { vm.openChartForSymbol(pos.symbol) },
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
                                 "${pos.id} • ${pos.lots} lot(s)",
@@ -363,25 +427,26 @@ fun DashboardScreen(
                         pos.legs.forEach { leg ->
                             Text(leg, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                         }
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
                                 "Entered ${pos.entryTime ?: "-"} • Realized ₹${String.format(Locale.US, "%+.2f", pos.realizedPnl)}",
                                 style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.align(Alignment.CenterVertically),
                             )
                             Row {
                                 TextButton(onClick = { vm.openChartForSymbol(pos.symbol) }) {
-                                    Text("Chart")
+                                    Text("Chart", maxLines = 1, softWrap = false)
                                 }
                                 Spacer(Modifier.width(4.dp))
                                 TextButton(
                                     onClick = { vm.closePosition(pos.id) },
                                     enabled = !state.isBusy,
                                 ) {
-                                    Text("Square Off", color = Red)
+                                    Text("Square Off", color = Red, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -419,16 +484,25 @@ fun DashboardScreen(
             onDismissRequest = { showOtpDialog = false },
             title = { Text("Submit mStock Daily OTP") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     OutlinedButton(onClick = { vm.requestOtp() }, modifier = Modifier.fillMaxWidth()) {
                         Text("1. Send OTP to Mobile")
                     }
+                    Text(
+                        "2. Enter OTP / TOTP",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = otpCode,
                         onValueChange = { otpCode = it.trim() },
-                        label = { Text("2. Enter OTP / TOTP") },
+                        placeholder = { Text("6-digit OTP") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             },

@@ -3,6 +3,8 @@ package com.laxmi.terminal.ui.screens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -19,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -28,21 +32,32 @@ import com.laxmi.terminal.ui.LaxmiViewModel
 import com.laxmi.terminal.ui.chart.CandlestickChart
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChartsScreen(
     state: LaxmiUiState,
     vm: LaxmiViewModel,
     modifier: Modifier = Modifier,
 ) {
+    val isLargeFont = LocalDensity.current.fontScale >= 1.35f
     val symbols = LaxmiViewModel.buildChartSymbolList(state.health)
     val timeframes = listOf("5m", "15m", "30m", "1h", "1d")
     val runningPosSyms = state.health?.positions?.map { it.symbol.uppercase() }?.toSet().orEmpty()
     val bundle = state.chartBundle ?: ChartBundle(symbol = state.selectedChartSymbol, rootSymbol = state.selectedChartSymbol)
 
-    Column(
-        modifier = modifier
+    val containerMod = if (isLargeFont) {
+        modifier
             .fillMaxSize()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    } else {
+        modifier
+            .fillMaxSize()
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    }
+
+    Column(
+        modifier = containerMod,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         // Scrip selector: NIFTY + every running scrip + S1 candidates
@@ -105,23 +120,29 @@ fun ChartsScreen(
         CandlestickChart(
             bundle = bundle,
             visibility = state.indicatorVisibility,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
+            modifier = if (isLargeFont) {
+                Modifier
+                    .fillMaxWidth()
+                    .height(380.dp)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            },
         )
 
         // Running position summary / quick refresh footer (zero direct buy/sell buttons)
         val activePos = bundle.activePosition
         if (activePos != null) {
             Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column {
+                    Column(modifier = Modifier.fillMaxWidth(if (isLargeFont) 1f else 0.65f)) {
                         Text(
                             "${activePos.id} • ${activePos.lots} lot(s)",
                             fontWeight = FontWeight.Bold,
@@ -134,23 +155,24 @@ fun ChartsScreen(
                         )
                     }
                     OutlinedButton(onClick = { vm.closePosition(activePos.id) }) {
-                        Text("Square Off", color = Color(0xFFEF4444))
+                        Text("Square Off", color = Color(0xFFEF4444), maxLines = 1, softWrap = false)
                     }
                 }
             }
         } else if (bundle.quote != null) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     "${bundle.symbol} Bid ${String.format(Locale.US, "%.2f", bundle.quote.bid)} / Ask ${String.format(Locale.US, "%.2f", bundle.quote.ask)}",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
                 OutlinedButton(onClick = { vm.refreshChart() }) {
-                    Text("Refresh")
+                    Text("Refresh", maxLines = 1, softWrap = false)
                 }
             }
         }

@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Dashboard
@@ -55,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -152,12 +155,19 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                             modifier = Modifier.size(26.dp),
                         )
                         Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("Laxmi", style = MaterialTheme.typography.titleMedium)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Laxmi",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = state.health?.brokerAuthState ?: state.serverUrl,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -165,7 +175,7 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                 actions = {
                     if (state.health?.brokerAuthState == "AWAITING_OTP") {
                         TextButton(onClick = { showGlobalOtpDialog = true }) {
-                            Text("OTP", color = Color(0xFFF59E0B))
+                            Text("OTP", color = Color(0xFFF59E0B), maxLines = 1, softWrap = false)
                         }
                     }
                     IconButton(onClick = { vm.refreshAll() }) {
@@ -187,7 +197,14 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                         selected = state.activeTab == tab,
                         onClick = { vm.selectTab(tab) },
                         icon = { Icon(icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
+                        label = {
+                            Text(
+                                text = tab.label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                 }
             }
@@ -216,7 +233,7 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = { vm.clearBanners() }) {
-                        Text("Dismiss")
+                        Text("Dismiss", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -236,7 +253,10 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
             onDismissRequest = { showGlobalOtpDialog = false },
             title = { Text("mStock OTP Verification") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         state.health?.brokerAuthError ?: "Verify your daily mStock OTP to connect live quotes & orders.",
                         style = MaterialTheme.typography.bodySmall,
@@ -244,10 +264,15 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                     OutlinedButton(onClick = { vm.requestOtp() }, modifier = Modifier.fillMaxWidth()) {
                         Text("1. Send OTP to Mobile")
                     }
+                    Text(
+                        "2. Enter OTP / TOTP",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = otpCode,
                         onValueChange = { otpCode = it.trim() },
-                        label = { Text("2. Enter OTP / TOTP") },
+                        placeholder = { Text("6-digit OTP") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),

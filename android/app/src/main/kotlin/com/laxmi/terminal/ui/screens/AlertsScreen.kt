@@ -64,17 +64,25 @@ fun AlertsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("OCI Backend & Notifications", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Server URL (e.g. https://<ip>.sslip.io)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = urlDraft,
                         onValueChange = { urlDraft = it },
-                        label = { Text("Server URL (e.g. https://<ip>.sslip.io)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "Bearer API Token",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = tokenDraft,
                         onValueChange = { tokenDraft = it },
-                        label = { Text("Bearer API Token") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
@@ -84,7 +92,7 @@ fun AlertsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                             Text("Background SSE Notification Service", style = MaterialTheme.typography.bodyMedium)
                             Text(
                                 "Instant Buy/Sell push alerts even while app is minimized.",
@@ -113,14 +121,27 @@ fun AlertsScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { vm.requestOtp() }, enabled = !state.isBusy) {
-                            Text("Send OTP")
-                        }
+                    OutlinedButton(
+                        onClick = { vm.requestOtp() },
+                        enabled = !state.isBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Send OTP to Mobile", maxLines = 1, softWrap = false)
+                    }
+                    Text(
+                        "OTP / TOTP",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         OutlinedTextField(
                             value = otpDraft,
                             onValueChange = { otpDraft = it.trim() },
-                            label = { Text("OTP / TOTP") },
+                            placeholder = { Text("6-digit OTP") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f),
@@ -132,26 +153,30 @@ fun AlertsScreen(
                             },
                             enabled = !state.isBusy && otpDraft.isNotBlank(),
                         ) {
-                            Text("Verify")
+                            Text("Verify", maxLines = 1, softWrap = false)
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = cookieDraft,
-                            onValueChange = { cookieDraft = it },
-                            label = { Text("Chartink ci_session cookie") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                vm.updateChartinkCookie(cookieDraft)
-                                cookieDraft = ""
-                            },
-                            enabled = !state.isBusy && cookieDraft.isNotBlank(),
-                        ) {
-                            Text("Update")
-                        }
+                    Text(
+                        "Chartink ci_session cookie",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = cookieDraft,
+                        onValueChange = { cookieDraft = it },
+                        placeholder = { Text("Paste cookie value") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            vm.updateChartinkCookie(cookieDraft)
+                            cookieDraft = ""
+                        },
+                        enabled = !state.isBusy && cookieDraft.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Update Chartink Cookie", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -186,13 +211,23 @@ fun AlertsScreen(
                         .clickable { vm.openChartForSymbol(trade.symbol) },
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
                                 "${if (isBuy) "▲ BUY" else "▼ SELL"} • [${trade.strategy}] ${trade.tradingsymbol}",
                                 color = if (isBuy) Green else Red,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                             )
-                            Text(trade.mode, style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                trade.mode,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                         Text(
                             "${trade.quantity} qty @ ₹${String.format(Locale.US, "%.2f", trade.price)} • ${trade.reason}",
@@ -229,8 +264,9 @@ fun AlertsScreen(
                             .fillMaxWidth()
                             .padding(10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("${c.symbolName} (${c.side} x${c.quantity})", fontWeight = FontWeight.Medium)
                             Text(
                                 "Entry ₹${String.format(Locale.US, "%.2f", c.entryPrice)} → Exit ₹${String.format(Locale.US, "%.2f", c.exitPrice)}",
@@ -243,6 +279,8 @@ fun AlertsScreen(
                             color = if (c.realizedPnl >= 0) Green else Red,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
