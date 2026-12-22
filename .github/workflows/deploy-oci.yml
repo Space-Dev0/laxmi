@@ -52,4 +52,4 @@ jobs:
           key: ${{ secrets.OCI_SSH_KEY }}
           script_stop: true
           script: |
-            FORCE_RESTART=${{ steps.guard.outputs.force }} /opt/laxmi/deploy/remote-deploy.sh
+            FORCE_RESTART=${{ steps.guard.outputs.force }} bash /opt/laxmi/deploy/remote-deploy.sh
