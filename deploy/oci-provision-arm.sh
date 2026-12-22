@@ -93,6 +93,7 @@ LAXMI_OPENCHARTS_HOST=127.0.0.1
 LAXMI_OPENCHARTS_PORT=8787
 LAXMI_HEADLESS=1
 EOF
+sudo chown ubuntu:ubuntu /etc/laxmi/laxmi.env
 sudo chmod 600 /etc/laxmi/laxmi.env
 sudo systemctl restart laxmi"
 
