@@ -9,6 +9,15 @@ export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update -y
 sudo apt-get install -y git curl unzip ca-certificates gnupg chrony ufw jq
 
+# Ensure 2 GB swap exists on 1 GiB RAM VMs so uv sync / Vite builds never OOM
+if ! swapon --show | grep -q '/swapfile'; then
+  sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+  sudo chmod 600 /swapfile
+  sudo mkswap /swapfile
+  sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+fi
+
 # Set timezone & ensure NTP clock sync for exact IST market timing
 sudo timedatectl set-timezone Asia/Kolkata
 sudo systemctl enable --now chrony
@@ -46,7 +55,7 @@ cd /opt/laxmi
 
 printf 'VITE_ADAPTER=laxmi\n' > /opt/laxmi/opencharts/.env.local
 if [[ ! -d /opt/laxmi/opencharts/dist ]]; then
-  (cd /opt/laxmi/opencharts && npm ci --no-audit --no-fund && npm run build)
+  (cd /opt/laxmi/opencharts && npm ci --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=1536" npm run build)
 fi
 
 chmod +x /opt/laxmi/deploy/remote-deploy.sh
@@ -64,11 +73,15 @@ sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw --force enable
 
-# Configure Caddy reverse proxy with automatic Let's Encrypt HTTPS via sslip.io
+# Configure Caddy reverse proxy with automatic Let's Encrypt HTTPS
 if [[ -z "$PUBLIC_IP" ]]; then
   PUBLIC_IP=$(curl -fsS https://api.ipify.org)
 fi
-DOMAIN="${PUBLIC_IP}.sslip.io"
+if [[ "$PUBLIC_IP" =~ [a-zA-Z] ]]; then
+  DOMAIN="$PUBLIC_IP"
+else
+  DOMAIN="${PUBLIC_IP}.sslip.io"
+fi
 sudo tee /etc/caddy/Caddyfile >/dev/null <<EOF
 ${DOMAIN} {
     encode gzip

@@ -60,7 +60,7 @@ git reset --hard "$NEW_SHA"
 if [[ ! -d opencharts/dist ]] || git diff --name-only "$PREV_SHA" "$NEW_SHA" | grep -q '^opencharts/'; then
   echo "[deploy] Rebuilding OpenCharts frontend..."
   printf 'VITE_ADAPTER=laxmi\n' > opencharts/.env.local
-  (cd opencharts && npm ci --no-audit --no-fund && npm run build)
+  (cd opencharts && npm ci --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=1536" npm run build)
 fi
 
 # Syntax & import smoke test before touching running daemon
