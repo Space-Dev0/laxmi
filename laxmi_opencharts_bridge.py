@@ -1,11 +1,11 @@
 """
-laxmi_opencharts_bridge.py - HTTP/SSE Backend Bridge integrating OpenCharts with LaxmiStrategyManager.
+laxmi_opencharts_bridge.py - Lightweight HTTP/SSE API Bridge for LaxmiStrategyManager.
 
 Provides:
-  - /api/opencharts/health, /symbols, /candles, /quote, /stream (SSE)
-  - /api/opencharts/accounts, /positions, /orders, /closed, /positions/<id>
+  - /api/healthz (unauthenticated liveness check)
+  - /api/opencharts/health, /symbols, /candles, /chart-bundle, /markers, /events, /quote, /stream (SSE)
+  - /api/opencharts/accounts, /positions, /orders, /closed, /positions/<id>, /config, /auth/*
   - /api/opencharts/strategy-action (Chartink S1 scan, S1/S2/S3 toggles, pause/resume, paper toggle, quick trade, exit_all)
-  - Static UI serving from opencharts/dist (or seamless dev proxy via Vite on :5173)
 
 Can run attached to live `main.py` OR standalone (`uv run laxmi_opencharts_bridge.py`) in paper/Yahoo mode without OTP.
 """
@@ -16,7 +16,6 @@ import copy
 import hmac
 import json
 import logging
-import mimetypes
 import os
 import queue
 import re
@@ -478,7 +477,6 @@ class LaxmiOpenChartsBridge:
         self.mgr = mgr
         self.host = host
         self.port = int(port)
-        self.static_dir = static_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "opencharts", "dist")
         self.api_token = (api_token if api_token is not None else os.environ.get("LAXMI_API_TOKEN", "")).strip() or None
         self.auth_handlers = auth_handlers or {}
         self.market_cache = MarketDataBridgeCache(mgr)
@@ -848,7 +846,7 @@ class LaxmiOpenChartsBridge:
                 log.debug("[OpenCharts HTTP] " + (format % args))
 
             def _send_json(self, code: int, payload: object) -> None:
-                raw = json.dumps(payload).encode("utf-8")
+                raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -947,8 +945,9 @@ class LaxmiOpenChartsBridge:
                     return self._send_json(200, bridge.get_closed_payload(page=page))
                 if path == "/api/opencharts/stream":
                     return self._serve_sse(qs)
-
-                return self._serve_static(path)
+                if path == "/":
+                    return self._send_json(200, {"service": "laxmi-api", "status": "ok", "health": "/api/healthz"})
+                return self._send_json(404, {"error": f"Unknown endpoint {path}"})
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
@@ -1058,32 +1057,17 @@ class LaxmiOpenChartsBridge:
                     if sub_q is not None and hasattr(bridge.mgr, "unsubscribe_events"):
                         bridge.mgr.unsubscribe_events(sub_q)
 
-            def _serve_static(self, url_path: str) -> None:
-                root = os.path.abspath(bridge.static_dir)
-                if not os.path.isdir(root):
-                    return self._send_json(
-                        404,
-                        {"error": "OpenCharts UI build not found in opencharts/dist. Run 'npm run dev' in opencharts/ or 'npm run build'."},
-                    )
-                rel = url_path.lstrip("/") or "index.html"
-                full = os.path.abspath(os.path.join(root, rel))
-                if not full.startswith(root) or not os.path.isfile(full):
-                    full = os.path.join(root, "index.html")
-                ctype, _ = mimetypes.guess_type(full)
-                with open(full, "rb") as f:
-                    data = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", ctype or "application/octet-stream")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
         return BridgeHandler
 
     def start(self, blocking: bool = False) -> None:
         if self._server is not None:
             return
-        self._server = ThreadingHTTPServer((self.host, self.port), self.make_handler())
+
+        class _FastThreadingHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = _FastThreadingHTTPServer((self.host, self.port), self.make_handler())
         url = f"http://{self.host}:{self.port}"
         log.info(f"[OpenCharts] Bridge listening at {url}")
         if blocking:

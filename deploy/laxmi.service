@@ -1,5 +1,5 @@
 [Unit]
-Description=Laxmi Algorithmic Trading Bot & OpenCharts Bridge
+Description=Laxmi Algorithmic Trading Bot & API Bridge
 After=network-online.target chrony.service
 Wants=network-online.target
 
@@ -11,10 +11,13 @@ WorkingDirectory=/opt/laxmi
 EnvironmentFile=/etc/laxmi/laxmi.env
 Environment="PYTHONUNBUFFERED=1"
 Environment="LAXMI_HEADLESS=1"
+Environment="MALLOC_ARENA_MAX=2"
 ExecStart=/home/ubuntu/.local/bin/uv run main.py --headless
 Restart=always
 RestartSec=3
 TimeoutStopSec=20
+Nice=-5
+LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal
 

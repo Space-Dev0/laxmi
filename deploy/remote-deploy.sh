@@ -53,14 +53,10 @@ fi
 # Pull code (preserves untracked config.local.yaml and .cache/)
 git reset --hard "$NEW_SHA"
 
-# Sync Python environment
-/home/ubuntu/.local/bin/uv sync --frozen
-
-# Build OpenCharts static UI if changed or missing
-if [[ ! -d opencharts/dist ]] || git diff --name-only "$PREV_SHA" "$NEW_SHA" | grep -q '^opencharts/'; then
-  echo "[deploy] Rebuilding OpenCharts frontend..."
-  printf 'VITE_ADAPTER=laxmi\n' > opencharts/.env.local
-  (cd opencharts && npm ci --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=1536" npm run build)
+# Sync Python environment only when dependencies changed or .venv missing
+if [[ ! -d .venv ]] || git diff --name-only "$PREV_SHA" "$NEW_SHA" | grep -qE '^(pyproject\.toml|uv\.lock)$'; then
+  echo "[deploy] Syncing Python environment..."
+  /home/ubuntu/.local/bin/uv sync --frozen
 fi
 
 # Syntax & import smoke test before touching running daemon

@@ -1,4 +1,4 @@
-name: Deploy Laxmi to OCI
+name: Deploy Laxmi to Cloud Server
 
 on:
   push:
@@ -22,27 +22,12 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
 
       - name: Install Python dependencies & run pytest
         run: |
           uv sync --frozen
           uv run pytest -v
-
-      - name: Set up Node.js & test OpenCharts
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: opencharts/package-lock.json
-
-      - name: Typecheck, test & build OpenCharts
-        run: |
-          cd opencharts
-          printf 'VITE_ADAPTER=laxmi\n' > .env.local
-          npm ci --no-audit --no-fund
-          npm run typecheck
-          npx vitest run src/__tests__/laxmiAdapter.test.ts
-          npm run build
 
   deploy:
     needs: ci
@@ -59,7 +44,7 @@ jobs:
             echo "force=0" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy to OCI ARM64 server over SSH
+      - name: Deploy Laxmi server over SSH
         uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.OCI_HOST }}

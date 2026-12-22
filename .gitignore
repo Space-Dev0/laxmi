@@ -25,13 +25,6 @@ temp.*
 config.local.yaml
 .env
 *.env
-!opencharts/.env.example
-
-# OpenCharts build & secrets
-opencharts/node_modules/
-opencharts/dist/
-opencharts/dist-lib/
-opencharts/.env.local
 
 # Android build artifacts
 android/.gradle/
