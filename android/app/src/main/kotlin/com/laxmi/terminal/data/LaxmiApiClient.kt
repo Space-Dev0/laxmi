@@ -202,6 +202,7 @@ class LaxmiApiClient(
             .build()
         val sseClient = httpClient.newBuilder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
         return EventSources.createFactory(sseClient).newEventSource(
             req,
@@ -229,9 +230,10 @@ class LaxmiApiClient(
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }

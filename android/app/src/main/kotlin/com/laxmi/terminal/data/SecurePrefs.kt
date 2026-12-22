@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.laxmi.terminal.BuildConfig
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -20,7 +21,7 @@ class SecurePrefs(context: Context) {
         }
 
     var apiToken: String
-        get() = decrypt(prefs.getString(KEY_API_TOKEN_ENC, null)) ?: ""
+        get() = decrypt(prefs.getString(KEY_API_TOKEN_ENC, null)) ?: DEFAULT_API_TOKEN
         set(value) {
             val enc = if (value.isBlank()) null else encrypt(value.trim())
             prefs.edit().putString(KEY_API_TOKEN_ENC, enc).apply()
@@ -37,6 +38,20 @@ class SecurePrefs(context: Context) {
         set(value) {
             prefs.edit().putBoolean(KEY_SSE_ENABLED, value).apply()
         }
+
+    init {
+        // Migrate old unauthenticated LAN default to the deployed Azure HTTPS endpoint once
+        val savedUrl = prefs.getString(KEY_SERVER_URL, null)
+        if (!prefs.getBoolean(KEY_MIGRATED_AZURE, false)) {
+            if ((savedUrl == null || savedUrl == "http://192.168.29.9:8787") && DEFAULT_API_TOKEN.isNotBlank()) {
+                serverUrl = DEFAULT_SERVER_URL
+                if (prefs.getString(KEY_API_TOKEN_ENC, null).isNullOrBlank()) {
+                    apiToken = DEFAULT_API_TOKEN
+                }
+            }
+            prefs.edit().putBoolean(KEY_MIGRATED_AZURE, true).apply()
+        }
+    }
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -88,6 +103,8 @@ class SecurePrefs(context: Context) {
         private const val KEY_API_TOKEN_ENC = "api_token_enc"
         private const val KEY_LAST_EVENT_ID = "last_event_id"
         private const val KEY_SSE_ENABLED = "sse_monitor_enabled"
-        const val DEFAULT_SERVER_URL = "http://192.168.29.9:8787"
+        private const val KEY_MIGRATED_AZURE = "migrated_azure_v1"
+        val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL
+        val DEFAULT_API_TOKEN: String = BuildConfig.DEFAULT_API_TOKEN
     }
 }

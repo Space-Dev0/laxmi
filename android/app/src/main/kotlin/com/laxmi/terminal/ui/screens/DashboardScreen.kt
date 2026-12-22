@@ -214,6 +214,7 @@ fun DashboardScreen(
                         Triple("S1", "Strategy 1 • Auto Chartink Scanner + ADX/ATR", health?.strategies?.get("S1") ?: true),
                         Triple("S2", "Strategy 2 • ATM Option + 5m EMA Rotation", health?.strategies?.get("S2") ?: true),
                         Triple("S3", "Strategy 3 • ITM-1 Hedge + Future Rotation", health?.strategies?.get("S3") ?: true),
+                        Triple("S4", "Strategy 4 • BankNifty 30m Base Breakout", health?.strategies?.get("S4") ?: true),
                     ).forEach { (sid, desc, enabled) ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

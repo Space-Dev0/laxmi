@@ -13,6 +13,11 @@ val keystoreProps = Properties().apply {
   }
 }
 
+val defaultServerUrl = (keystoreProps.getProperty("defaultServerUrl") ?: "https://laxmi-84a1e065.indiasouthcentral.cloudapp.azure.com")
+  .replace("\"", "\\\"")
+val defaultApiToken = (keystoreProps.getProperty("defaultApiToken") ?: "")
+  .replace("\"", "\\\"")
+
 android {
   namespace = "com.laxmi.terminal"
   compileSdk = 36
@@ -22,6 +27,8 @@ android {
     targetSdk = 35
     versionCode = 1
     versionName = "1.0"
+    buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServerUrl\"")
+    buildConfigField("String", "DEFAULT_API_TOKEN", "\"$defaultApiToken\"")
   }
 
   signingConfigs {
