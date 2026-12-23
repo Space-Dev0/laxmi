@@ -5,6 +5,8 @@ import com.laxmi.terminal.model.BotEvent
 import com.laxmi.terminal.model.CandleBar
 import com.laxmi.terminal.model.TradeMarker
 import com.laxmi.terminal.ui.AppTab
+import com.laxmi.terminal.ui.chart.computeZoomViewport
+import com.laxmi.terminal.ui.chart.formatAxisTimeLabel
 import com.laxmi.terminal.ui.chart.mapMarkersToBarIndices
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -119,5 +121,52 @@ class LaxmiClientAndChartTest {
         assertEquals("order.halted", ev.type)
         assertEquals(42L, ev.id)
         assertTrue(ev.reason!!.contains("HALTED"))
+    }
+
+    @Test
+    fun chartTimeLabels_andAnchoredZoomViewport_workCorrectly() {
+        // Same IST day -> HH:mm after initial dd MMM HH:mm label; day transition -> dd MMM HH:mm; 1d -> dd MMM
+        val t1 = 1766463900L // 2025-12-23 09:55 IST (or corresponding IST date)
+        val t2 = t1 + 1800L // +30m same day
+        val tNextDay = t1 + 86400L // +1 day
+        val first = formatAxisTimeLabel(t1, "5m", null)
+        val sameDay = formatAxisTimeLabel(t2, "5m", t1)
+        val nextDay = formatAxisTimeLabel(tNextDay, "5m", t2)
+        val daily = formatAxisTimeLabel(t1, "1d", null)
+        assertTrue(first.contains(":") && first.contains(" "))
+        assertTrue(sameDay.contains(":") && !sameDay.contains(" "))
+        assertTrue(nextDay.contains(":") && nextDay.contains(" "))
+        assertTrue(!daily.contains(":"))
+
+        // Pinch zoom anchored at center keeps center candle index invariant
+        val total = 200
+        val initVis = 80f
+        val initScroll = 20f
+        val centerAnchorBefore = initScroll + 0.5f * initVis
+        val (zoomedVis, zoomedScroll) = computeZoomViewport(
+            visibleCount = initVis,
+            scrollOffset = initScroll,
+            total = total,
+            zoom = 2.0f,
+            panX = 0f,
+            plotWidthPx = 400f,
+            centroidX = 200f,
+        )
+        assertEquals(40f, zoomedVis, 0.01f)
+        val centerAnchorAfter = zoomedScroll + 0.5f * zoomedVis
+        assertEquals(centerAnchorBefore, centerAnchorAfter, 0.01f)
+
+        // Pan right drags earlier bars into view (increases scrollOffset)
+        val (pannedVis, pannedScroll) = computeZoomViewport(
+            visibleCount = 40f,
+            scrollOffset = 0f,
+            total = total,
+            zoom = 1.0f,
+            panX = 100f,
+            plotWidthPx = 400f,
+            centroidX = 200f,
+        )
+        assertEquals(40f, pannedVis, 0.01f)
+        assertEquals(10f, pannedScroll, 0.01f)
     }
 }

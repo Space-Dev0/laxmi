@@ -123,7 +123,7 @@ fun ChartsScreen(
             modifier = if (isLargeFont) {
                 Modifier
                     .fillMaxWidth()
-                    .height(380.dp)
+                    .height(430.dp)
             } else {
                 Modifier
                     .fillMaxWidth()
