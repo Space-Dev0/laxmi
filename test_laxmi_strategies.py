@@ -3140,4 +3140,208 @@ def test_auto_exit_and_empty_oid_guards_stop_infinite_retry_storm(sample_csv, ba
     assert "S1:ABB" not in mgr._auto_exit_failures
 
 
+def test_paper_live_mode_switch_isolates_positions_and_state_files(sample_csv, base_cfg, tmp_path):
+    """Switching LIVE <-> PAPER isolates state files & positions so paper trades never trigger live orders."""
+    from laxmi_opencharts_bridge import LaxmiOpenChartsBridge
+
+    base_cfg["defaults"]["paper_trading"] = False
+    prices = {
+        "ABB-EQ": 7400.0,
+        "ABB26DECFUT": 7410.0,
+        "ABB26DEC7400CE": 120.0,
+        "ABB26DEC7400PE": 90.0,
+    }
+    mc = FakeMConnect(prices=prices)
+    live_state_path = str(tmp_path / "laxmi_live_state.json")
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=live_state_path,
+        now_fn=lambda: datetime(2026, 12, 23, 10, 0, tzinfo=IST),
+    )
+    bridge = LaxmiOpenChartsBridge(mgr)
+
+    # Open a LIVE S2 Call
+    ok_live, _ = mgr.enter_manual_option("ABB", "CE", lots=1)
+    assert ok_live and "S2:ABB" in mgr.positions
+    assert mgr.positions["S2:ABB"]["main_leg"]["opt_type"] == "CE"
+    live_orders_before = len(mc.orders)
+
+    # Switch to PAPER via bridge action -> LIVE positions isolated out of memory
+    ok_sw1, _ = bridge.handle_strategy_action({"action": "paper", "enabled": True})
+    assert ok_sw1 and mgr.paper_trading is True
+    assert mgr.positions == {}
+
+    # Open a PAPER S2 Put -> does NOT touch mConnect live orders
+    ok_pap, _ = mgr.enter_manual_option("ABB", "PE", lots=1)
+    assert ok_pap and "S2:ABB" in mgr.positions
+    assert mgr.positions["S2:ABB"]["main_leg"]["opt_type"] == "PE"
+    assert len(mc.orders) == live_orders_before
+
+    # Switch back to LIVE -> PAPER position disappears and original LIVE CE position restores cleanly
+    ok_sw2, _ = bridge.handle_strategy_action({"action": "paper", "enabled": False})
+    assert ok_sw2 and mgr.paper_trading is False
+    assert "S2:ABB" in mgr.positions
+    assert mgr.positions["S2:ABB"]["main_leg"]["opt_type"] == "CE"
+
+
+def test_handle_close_position_closes_exact_strategy_only(sample_csv, base_cfg, tmp_path):
+    """Closing S2:ABB via bridge must NOT close S1:ABB for the same underlying symbol."""
+    from laxmi_opencharts_bridge import LaxmiOpenChartsBridge
+
+    base_cfg["defaults"]["paper_trading"] = True
+    prices = {
+        "ABB-EQ": 7400.0,
+        "ABB26DECFUT": 7410.0,
+        "ABB26DEC7400CE": 120.0,
+    }
+    mc = FakeMConnect(prices=prices)
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "exact_close.json"),
+        now_fn=lambda: datetime(2026, 12, 23, 10, 5, tzinfo=IST),
+    )
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB",
+        "strategy": "S1",
+        "symbol": "ABB",
+        "lots": 1,
+        "capital_deployed": 15000.0,
+        "realized_pnl": 0.0,
+        "entry_ts": 1000.0,
+        "main_leg": {
+            "exchange": "NFO",
+            "tradingsymbol": "ABB26DEC7400CE",
+            "token": 70131,
+            "tick_size": 0.05,
+            "opt_type": "CE",
+            "side": "BUY",
+            "qty": 125,
+            "entry_price": 120.0,
+            "last_ltp": 120.0,
+        },
+        "hedge_leg": None,
+    }
+    ok_s2, _ = mgr.enter_manual_option("ABB", "CE", lots=1)
+    assert ok_s2 and "S2:ABB" in mgr.positions
+
+    bridge = LaxmiOpenChartsBridge(mgr)
+    ok_cl, _ = bridge.handle_close_position("S2:ABB::main_leg")
+    assert ok_cl
+    assert "S2:ABB" not in mgr.positions
+    assert "S1:ABB" in mgr.positions
+
+
+def test_s2_and_s3_rotation_disabled_and_failed_leg2_cleanup(sample_csv, base_cfg, tmp_path):
+    """Verify rotation_enabled=False halts rotations and failed Leg 2 cleanup prevents duplicate SELLs."""
+    base_cfg["defaults"]["paper_trading"] = False
+    base_cfg["strategy_2_manual_option"]["rotation_enabled"] = False
+    base_cfg["strategy_3_hedge_position"]["rotation_enabled"] = False
+
+    # Bearish crossover candles at last completed bar
+    t0 = datetime(2026, 12, 23, 10, 0, tzinfo=IST)
+    closes = [7400.0] * 26 + [7415.0, 7420.0, 7360.0, 7355.0]
+    candles = [
+        [(t0 + timedelta(minutes=5 * i)).isoformat(), c, c + 3.0, c - 3.0, c, 1000]
+        for i, c in enumerate(closes)
+    ]
+    prices = {
+        "ABB-EQ": 7360.0,
+        "ABB26DECFUT": 7365.0,
+        "ABB26DEC7400CE": 100.0,
+        "ABB26DEC7400PE": 140.0,
+        "ABB26DEC7600PE": 280.0,
+        "ABB26DEC7200PE": 50.0,
+    }
+    mc = FakeMConnect(prices=prices, candles=candles)
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "rot_cleanup.json"),
+        now_fn=lambda: datetime(2026, 12, 23, 10, 30, tzinfo=IST),
+    )
+
+    ok_s2, _ = mgr.enter_manual_option("ABB", "CE", lots=1)
+    ok_s3, _ = mgr.enter_hedge_position("ABB", "LONG", lots=1)
+    assert ok_s2 and ok_s3
+    orders_before = len(mc.orders)
+
+    # With rotation_enabled=False, neither S2 nor S3 rotates on bearish crossover
+    mgr._monitor_strategy_2(mgr.positions["S2:ABB"], net_pct=0.0)
+    mgr._monitor_strategy_3(mgr.positions["S3:ABB"], net_pct=0.0)
+    assert len(mc.orders) == orders_before
+
+    # Enable rotation, but fail Leg 2 BUY of PE/REV future
+    mgr.s2_cfg["rotation_enabled"] = True
+    mgr.s3_cfg["rotation_enabled"] = True
+    mc.fail_symbol = "ABB26DEC7400PE"
+    mgr._monitor_strategy_2(mgr.positions["S2:ABB"], net_pct=0.0)
+    # S2 closed main_leg and failed re-entry -> position must be popped (no stale main_leg left to double-sell!)
+    assert "S2:ABB" not in mgr.positions
+
+    # Fail S3 Leg 2 SELL reversal on future
+    mc.fail_symbol = "ABB26DECFUT"
+    mgr.last_candle_ts.pop("S3:ABB", None)
+    # Make place_order fail only on the 2nd order (S3_FUT_REV)
+    orig_orders_len = len(mc.orders)
+
+    def fail_s3_rev(**kwargs):
+        mc.orders.append(kwargs)
+        if kwargs.get("_tag") == "S3_FUT_REV":
+            return MockResp([{"status": "error", "message": "Simulated rev failure"}])
+        return MockResp([{"status": "success", "data": {"order_id": f"OID_{len(mc.orders)}"}}])
+
+    mc.place_order = fail_s3_rev
+    mgr._monitor_strategy_3(mgr.positions["S3:ABB"], net_pct=0.0)
+    assert len(mc.orders) == orig_orders_len + 2
+    assert mgr.positions["S3:ABB"]["future_leg"] is None
+    assert mgr.positions["S3:ABB"]["hedge_leg"] is not None
+
+
+def test_strategy_toggle_persists_local_yaml_and_bridge_quote_uses_bid_ask(sample_csv, base_cfg, tmp_path):
+    """Toggling S1..S4 persists to config.local.yaml and MarketDataBridgeCache reads live bid/ask depth."""
+    from laxmi_opencharts_bridge import MarketDataBridgeCache
+
+    local_cfg = tmp_path / "config.local.yaml"
+    local_cfg.write_text("defaults:\n  paper_trading: true\n", encoding="utf-8")
+    base_cfg["_config_local_path"] = str(local_cfg)
+
+    mc = FakeMConnect(prices={"ABB-EQ": 7400.0})
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "toggle_state.json"),
+    )
+    ok_dis, _ = mgr.set_strategy_enabled("1,4", enabled=False)
+    assert ok_dis
+    assert mgr.get_strategy_states()["S1"] is False
+    assert mgr.get_strategy_states()["S4"] is False
+
+    import yaml
+    saved_yaml = yaml.safe_load(local_cfg.read_text(encoding="utf-8"))
+    assert saved_yaml["strategy_1_auto_call"]["enabled"] is False
+    assert saved_yaml["strategy_4_afternoon_ratio"]["enabled"] is False
+
+    # Verify MarketDataBridgeCache reads bid/ask depth keys cleanly
+    mgr.ticks_by_token[13] = {
+        "instrument_token": 13,
+        "last_price": 7402.0,
+        "depth": {
+            "bid": [{"price": 7401.5, "quantity": 50}],
+            "ask": [{"price": 7402.5, "quantity": 50}],
+        },
+    }
+    cache = MarketDataBridgeCache(mgr)
+    q = cache.get_quote("ABB")
+    assert q is not None
+    assert q["bid"] == 7401.5
+    assert q["ask"] == 7402.5
+
+
+
 

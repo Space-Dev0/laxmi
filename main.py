@@ -325,9 +325,9 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
     elif cmd == "paper":
         arg = parts[1].lower() if len(parts) > 1 else ""
         if arg == "on":
-            mgr.paper_trading = True
+            mgr.set_paper_trading(True)
         elif arg == "off":
-            mgr.paper_trading = False
+            mgr.set_paper_trading(False)
         print(f">> [MODE] {'PAPER TRADING' if mgr.paper_trading else 'LIVE TRADING'}")
     elif cmd in ("long", "short"):
         if len(parts) < 2:

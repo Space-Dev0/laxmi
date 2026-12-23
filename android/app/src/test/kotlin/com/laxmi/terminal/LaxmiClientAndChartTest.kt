@@ -1,8 +1,10 @@
 package com.laxmi.terminal
 
 import com.laxmi.terminal.data.LaxmiApiClient
+import com.laxmi.terminal.model.BotEvent
 import com.laxmi.terminal.model.CandleBar
 import com.laxmi.terminal.model.TradeMarker
+import com.laxmi.terminal.ui.AppTab
 import com.laxmi.terminal.ui.chart.mapMarkersToBarIndices
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -92,8 +94,30 @@ class LaxmiClientAndChartTest {
             assertEquals(1, bundle.candles.size)
             assertEquals(28.4, bundle.indicators.adx14[0], 0.01)
             assertTrue(bundle.markers.single().side == "BUY")
+            server.takeRequest()
+
+            // Pause & Mode switch actions serialize exact JSON payloads
+            server.enqueue(MockResponse().setBody("""{"ok":true,"message":"Bot paused."}"""))
+            server.enqueue(MockResponse().setBody("""{"ok":true,"message":"Mode set to PAPER."}"""))
+            assertTrue(client.setPaused(baseUrl, "tok-abc", true).getOrThrow().ok)
+            assertTrue(client.setPaperMode(baseUrl, "tok-abc", true).getOrThrow().ok)
+            val pauseBody = server.takeRequest().body.readUtf8()
+            val paperBody = server.takeRequest().body.readUtf8()
+            assertTrue(pauseBody.contains(""""action":"pause""""))
+            assertTrue(paperBody.contains(""""action":"paper"""") && paperBody.contains(""""enabled":true"""))
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun appTabs_remainCompactForLargeFontScaling_andOrderHaltedEventDecodes() {
+        assertEquals(listOf("Home", "Charts", "Config", "Alerts"), AppTab.entries.map { it.label })
+        val ev = LaxmiApiClient().json.decodeFromString<BotEvent>(
+            """{"type":"order.halted","id":42,"reason":"Automated exit HALTED for S1:ABB"}""",
+        )
+        assertEquals("order.halted", ev.type)
+        assertEquals(42L, ev.id)
+        assertTrue(ev.reason!!.contains("HALTED"))
     }
 }

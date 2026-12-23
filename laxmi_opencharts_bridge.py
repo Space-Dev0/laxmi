@@ -299,8 +299,8 @@ class MarketDataBridgeCache:
             if tick and float(tick.get("last_price") or 0) > 0:
                 ltp = float(tick["last_price"])
                 depth = tick.get("depth") or {}
-                buys = depth.get("buy") or []
-                sells = depth.get("sell") or []
+                buys = depth.get("bid") or depth.get("buy") or []
+                sells = depth.get("ask") or depth.get("sell") or []
                 bid = float(buys[0].get("price") or 0) if buys and float(buys[0].get("price") or 0) > 0 else ltp
                 ask = float(sells[0].get("price") or 0) if sells and float(sells[0].get("price") or 0) > 0 else round(ltp + tick_sz, 2)
                 return {"symbol": sym, "bid": bid, "ask": ask, "timestamp": int(time.time() * 1000)}
@@ -399,8 +399,8 @@ class OfflineMConnect:
         return {
             "last_price": px,
             "depth": {
-                "buy": [{"price": round(px, 2), "quantity": 500}],
-                "sell": [{"price": round(px + 0.05, 2), "quantity": 500}],
+                "bid": [{"price": round(px, 2), "quantity": 500}],
+                "ask": [{"price": round(px + 0.05, 2), "quantity": 500}],
             },
             "ohlc": {"open": px, "high": px, "low": px, "close": px},
             "timestamp": datetime.now(tz=IST).strftime("%Y-%m-%d %H:%M:%S"),
@@ -801,8 +801,9 @@ class LaxmiOpenChartsBridge:
     def handle_close_position(self, pos_id: str) -> tuple[bool, str]:
         decoded = urllib.parse.unquote(pos_id)
         base_pid = decoded.split("::", 1)[0]
-        target = base_pid.split(":", 1)[1] if ":" in base_pid else base_pid
-        return self.mgr.exit_position(target, reason="OPENCHARTS_CLOSE")
+        if ":" in base_pid:
+            return self.mgr.exit_position(base_pid, reason="OPENCHARTS_CLOSE")
+        return self.mgr.exit_position(base_pid, reason="OPENCHARTS_CLOSE")
 
     def handle_strategy_action(self, body: dict) -> tuple[bool, str]:
         action = str(body.get("action") or "").lower().strip()
@@ -813,8 +814,11 @@ class LaxmiOpenChartsBridge:
         if action == "resume":
             return self.mgr.set_paused(False)
         if action == "paper":
-            self.mgr.paper_trading = bool(body.get("enabled", True))
-            return True, f"Mode set to {'PAPER' if self.mgr.paper_trading else 'LIVE'}."
+            enabled = bool(body.get("enabled", True))
+            if hasattr(self.mgr, "set_paper_trading"):
+                return self.mgr.set_paper_trading(enabled)
+            self.mgr.paper_trading = enabled
+            return True, f"Mode set to {'PAPER' if enabled else 'LIVE'}."
         if action in ("enable", "disable"):
             return self.mgr.set_strategy_enabled(str(body.get("target") or "all"), enabled=(action == "enable"))
         if action == "exit_all":

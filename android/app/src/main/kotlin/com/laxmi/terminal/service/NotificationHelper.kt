@@ -20,6 +20,7 @@ object NotificationHelper {
     const val CHANNEL_TRADES = "laxmi_trades_channel"
     const val FOREGROUND_NOTIFICATION_ID = 1001
     const val AUTH_NOTIFICATION_ID = 1002
+    const val HALTED_NOTIFICATION_ID = 1003
     const val EXTRA_CHART_SYMBOL = "extra_chart_symbol"
     const val EXTRA_OPEN_OTP = "extra_open_otp"
 
@@ -137,5 +138,35 @@ object NotificationHelper {
             .setContentIntent(pi)
             .build()
         NotificationManagerCompat.from(context).notify(AUTH_NOTIFICATION_ID, notif)
+    }
+
+    fun notifyOrderHalted(context: Context, reason: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            HALTED_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL_TRADES)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle("Laxmi: Automated Order Halted")
+            .setContentText(reason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        NotificationManagerCompat.from(context).notify(HALTED_NOTIFICATION_ID, notif)
     }
 }

@@ -126,6 +126,13 @@ class LaxmiSseService : Service() {
             )
             return
         }
+        if (ev.type == "order.halted") {
+            NotificationHelper.notifyOrderHalted(
+                applicationContext,
+                ev.reason ?: "Automated broker order halted after repeated rejections. Check Dashboard.",
+            )
+            return
+        }
         if (ev.type != "trade.executed") return
         val trade = ev.trade ?: return
         NotificationHelper.notifyTrade(applicationContext, trade, eid)

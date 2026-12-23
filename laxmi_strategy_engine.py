@@ -80,7 +80,13 @@ class LaxmiStrategyManager:
 
         # Runtime flags
         self.paper_trading = bool(self.defaults.get("paper_trading", False))
-        self.state_file = state_file or (PAPER_STATE_FILE if self.paper_trading else LIVE_STATE_FILE)
+        if state_file:
+            self._live_state_file = f"{state_file}.live" if self.paper_trading else state_file
+            self._paper_state_file = state_file if self.paper_trading else f"{state_file}.paper"
+        else:
+            self._live_state_file = LIVE_STATE_FILE
+            self._paper_state_file = PAPER_STATE_FILE
+        self.state_file = self._paper_state_file if self.paper_trading else self._live_state_file
         self.paused = False
         self.shutdown_triggered = False
         self.running = False
@@ -143,6 +149,7 @@ class LaxmiStrategyManager:
         )
         self._quote_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="LaxmiQuotes")
         self._scan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LaxmiS1Scan")
+        self._s1_scan_lock = threading.Lock()
         self._scan_in_flight: bool = False
         self._auto_exit_failures: dict[str, dict] = {}
         self._auto_hedge_failures: dict[str, dict] = {}
@@ -402,6 +409,44 @@ class LaxmiStrategyManager:
         log.info(f"[{'PAUSED' if self.paused else 'RESUMED'}] {msg}")
         self._push_sse_payload("health.updated", {"paused": self.paused}, persist=False)
         return True, msg
+
+    def set_paper_trading(self, enabled: bool) -> tuple[bool, str]:
+        """Switch cleanly between PAPER and LIVE with isolated state files and zero cross-contamination."""
+        target = bool(enabled)
+        with self.lock:
+            if target == self.paper_trading:
+                mode_lbl = "PAPER" if target else "LIVE"
+                return True, f"Mode already set to {mode_lbl}."
+            self._save_state()
+            self.paper_trading = target
+            self.defaults["paper_trading"] = target
+            self.state_file = self._paper_state_file if target else self._live_state_file
+            self.positions.clear()
+            self.s1_entered_today.clear()
+            self.s1_reentry_watch.clear()
+            self.s4_entered_today.clear()
+            self.s4_entries_count.clear()
+            self.s4_used_buckets.clear()
+            self.s4_reentry_watch.clear()
+            self.closed_trades_log.clear()
+            self.recent_orders_log.clear()
+            self.trade_markers_log.clear()
+            self.events_log.clear()
+            self._event_seq = 0
+            self.last_candle_ts.clear()
+            self.daily_realized_pnl = 0.0
+            self.daily_losses_count = 0
+            self.daily_loss_cap_reached = False
+            self.peak_capital_deployed = 0.0
+            self.shutdown_triggered = False
+            self.eod_done_today = False
+            self._auto_exit_failures.clear()
+            self._auto_hedge_failures.clear()
+            self._load_state()
+        mode_lbl = "PAPER" if target else "LIVE"
+        log.info(f"[MODE] Switched to {mode_lbl} (state={self.state_file}, open={len(self.positions)}).")
+        self._push_sse_payload("health.updated", {"mode": mode_lbl}, persist=False)
+        return True, f"Mode set to {mode_lbl}."
 
     def _is_auto_retry_blocked(self, store: dict[str, dict], pos_id: str) -> tuple[bool, str]:
         with self.lock:
@@ -1137,6 +1182,10 @@ class LaxmiStrategyManager:
         return True, f"{sym}[{chosen_mode}]"
 
     def run_strategy_1_scan(self, force: bool = False) -> tuple[bool, str]:
+        with self._s1_scan_lock:
+            return self._run_strategy_1_scan_locked(force=force)
+
+    def _run_strategy_1_scan_locked(self, force: bool = False) -> tuple[bool, str]:
         if not self.s1_cfg.get("enabled", True):
             return False, "Strategy 1 is disabled in config."
         can_trade, gate_msg = self._can_open_new_trade()
@@ -2063,6 +2112,8 @@ class LaxmiStrategyManager:
             net_pct = ((float(pos.get("realized_pnl", 0.0)) + unr) / cap) * 100.0 if cap > 0 else 0.0
         if self._check_max_hold_exit(pos, net_pct):
             return
+        if not bool(self.s2_cfg.get("rotation_enabled", True)):
+            return
         pos_id = pos["id"]
         df = self._fetch_5m_candles("NFO", int(pos["fut_token"]))
         cross_dir, cross_rsn, bar_ts = evaluate_ema_crossover(df)
@@ -2082,6 +2133,7 @@ class LaxmiStrategyManager:
             return
 
         with self.lock:
+            pos["main_leg"] = None
             pos["realized_pnl"] = float(pos.get("realized_pnl", 0.0)) + leg_pnl
             cap_hit = self._record_closed_trade_pnl(leg_pnl, context=f"{pos_id} S2_ROT")
             if cap_hit:
@@ -2093,10 +2145,13 @@ class LaxmiStrategyManager:
         strike_mode = str(self.s2_cfg.get("option_strike", "ATM"))
         new_contract = self.catalog.pick_option_contract(pos["symbol"], want_opt, spot or main_leg["strike"], strike_mode)
         if not new_contract:
+            with self.lock:
+                self.positions.pop(pos_id, None)
+                self._save_state()
             return
         ok2, new_px, _ = self._execute_leg_order(new_contract, "BUY", int(main_leg["qty"]), "S2_ROT_ENTRY")
-        if ok2:
-            with self.lock:
+        with self.lock:
+            if ok2:
                 pos["main_leg"] = {
                     "exchange": "NFO",
                     "tradingsymbol": new_contract["tradingsymbol"],
@@ -2110,13 +2165,18 @@ class LaxmiStrategyManager:
                     "entry_price": new_px,
                     "last_ltp": new_px,
                 }
-                self._save_state()
+            else:
+                # Never leave old closed main_leg attached if re-entry fails
+                self.positions.pop(pos_id, None)
+            self._save_state()
 
     def _monitor_strategy_3(self, pos: dict, net_pct: float | None = None) -> None:
         if net_pct is None:
             unr, cap = self._compute_position_mtm(pos)
             net_pct = ((float(pos.get("realized_pnl", 0.0)) + unr) / cap) * 100.0 if cap > 0 else 0.0
         if self._check_max_hold_exit(pos, net_pct):
+            return
+        if not bool(self.s3_cfg.get("rotation_enabled", True)):
             return
         pos_id = pos["id"]
         df = self._fetch_5m_candles("NFO", int(pos["fut_token"]))
@@ -2139,6 +2199,7 @@ class LaxmiStrategyManager:
             return
 
         with self.lock:
+            pos["future_leg"] = None
             pos["realized_pnl"] = float(pos.get("realized_pnl", 0.0)) + fut_pnl
             cap_hit = self._record_closed_trade_pnl(fut_pnl, context=f"{pos_id} S3_FUT_ROT")
             hedge_leg = pos.get("hedge_leg") if cap_hit else None
@@ -2276,7 +2337,7 @@ class LaxmiStrategyManager:
         cap_deployed = round(buy_px * qty, 2)
         sl_disabled = sl_mode in ("NONE", "DISABLED", "OFF", "")
         sl_lvl = None if sl_disabled else round(float(signal_info["last_30m_low"]) if opt_type == "CE" else float(signal_info["last_30m_high"]), 2)
-        hm = datetime.now(tz=IST).strftime("%H:%M")
+        hm = self._now_fn().strftime("%H:%M")
 
         with self.lock:
             self.positions[f"S4:{sym}"] = {
@@ -2293,7 +2354,7 @@ class LaxmiStrategyManager:
                 "fut_exchange": fut_exch,
                 "capital_deployed": cap_deployed,
                 "realized_pnl": 0.0,
-                "entry_ts": time.time(),
+                "entry_ts": self._time_fn(),
                 "entry_time": hm,
                 "entry_num": int(entry_num),
                 "s4_entry_base_bucket": signal_info.get("base_bucket_ts"),
@@ -2345,7 +2406,7 @@ class LaxmiStrategyManager:
         if self.paused and not force:
             return False, "Bot is paused."
 
-        now = datetime.now(tz=IST)
+        now = self._now_fn()
         hm = now.strftime("%H:%M")
         today_str = now.strftime("%Y-%m-%d")
         start_hm = str(self.s4_cfg.get("entry_start_time", "12:15"))
@@ -2532,26 +2593,48 @@ class LaxmiStrategyManager:
     def set_strategy_enabled(self, target: str, enabled: bool) -> tuple[bool, str]:
         """Enable or disable one, multiple ('1,3'), or 'all' strategies dynamically."""
         cfg_map = {
-            "1": self.s1_cfg, "S1": self.s1_cfg,
-            "2": self.s2_cfg, "S2": self.s2_cfg,
-            "3": self.s3_cfg, "S3": self.s3_cfg,
-            "4": self.s4_cfg, "S4": self.s4_cfg,
+            "1": ("strategy_1_auto_call", self.s1_cfg),
+            "S1": ("strategy_1_auto_call", self.s1_cfg),
+            "2": ("strategy_2_manual_option", self.s2_cfg),
+            "S2": ("strategy_2_manual_option", self.s2_cfg),
+            "3": ("strategy_3_hedge_position", self.s3_cfg),
+            "S3": ("strategy_3_hedge_position", self.s3_cfg),
+            "4": ("strategy_4_afternoon_ratio", self.s4_cfg),
+            "S4": ("strategy_4_afternoon_ratio", self.s4_cfg),
         }
         toks = [t.strip().upper() for t in str(target).replace("+", ",").split(",") if t.strip()]
         if not toks or "ALL" in toks:
             toks = ["S1", "S2", "S3", "S4"]
 
         changed = []
-        for tok in toks:
-            if tok in cfg_map:
-                cfg_map[tok]["enabled"] = bool(enabled)
-                label = tok if tok.startswith("S") else f"S{tok}"
-                if label not in changed:
-                    changed.append(label)
-        if not changed:
-            return False, f"Unknown strategy selector '{target}'. Use 1, 2, 3, 4, 1,2,3,4, or all."
+        changed_sections: dict[str, bool] = {}
+        with self.lock:
+            for tok in toks:
+                if tok in cfg_map:
+                    sec_name, sec_dict = cfg_map[tok]
+                    sec_dict["enabled"] = bool(enabled)
+                    changed_sections[sec_name] = bool(enabled)
+                    label = tok if tok.startswith("S") else f"S{tok}"
+                    if label not in changed:
+                        changed.append(label)
+            if not changed:
+                return False, f"Unknown strategy selector '{target}'. Use 1, 2, 3, 4, 1,2,3,4, or all."
+            if self.config_local_path and changed_sections:
+                try:
+                    existing = {}
+                    if os.path.exists(self.config_local_path):
+                        with open(self.config_local_path, "r", encoding="utf-8") as f:
+                            existing = yaml.safe_load(f) or {}
+                    for sec_name, flag in changed_sections.items():
+                        existing.setdefault(sec_name, {})["enabled"] = flag
+                    with open(self.config_local_path, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(existing, f, sort_keys=False)
+                except Exception as exc:
+                    log.warning(f"Failed persisting strategy toggle to {self.config_local_path}: {exc}")
+            states = self.get_strategy_states()
+        self._push_sse_payload("health.updated", {"strategies": states}, persist=False)
         state_word = "ENABLED" if enabled else "DISABLED"
-        return True, f"{', '.join(changed)} {state_word}. Active: {self.get_strategy_states()}"
+        return True, f"{', '.join(changed)} {state_word}. Active: {states}"
 
     def attach_broker_session(self, mconnect, ticker=None, instrument_csv: str | None = None) -> None:
         """Upgrade from AWAITING_OTP / offline mode to a live authenticated mStock session."""
@@ -2627,9 +2710,8 @@ class LaxmiStrategyManager:
         with self.lock:
             d_patch = patch.get("defaults") or {}
             if isinstance(d_patch, dict):
-                if "paper_trading" in d_patch:
-                    self.paper_trading = bool(d_patch["paper_trading"])
-                    self.defaults["paper_trading"] = self.paper_trading
+                if "paper_trading" in d_patch and bool(d_patch["paper_trading"]) != self.paper_trading:
+                    self.set_paper_trading(bool(d_patch["paper_trading"]))
                 if "max_losses_per_day" in d_patch:
                     self.max_losses_per_day = max(0, int(d_patch["max_losses_per_day"]))
                     self.defaults["max_losses_per_day"] = self.max_losses_per_day
