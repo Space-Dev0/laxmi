@@ -622,8 +622,10 @@ def verify_order_fill(
     Poll order_book briefly for live IOC orders to verify fill status and actual average_price.
     Returns (filled_ok, actual_fill_price, status_message).
     """
-    if not order_id or not hasattr(mconnect, "get_order_book"):
+    if not hasattr(mconnect, "get_order_book"):
         return True, float(fallback_price), "Assumed filled (no order_book)"
+    if not order_id:
+        return False, 0.0, "Order failed: missing order_id from broker response"
 
     for delay in (0.15, 0.30, 0.50):
         time.sleep(delay)

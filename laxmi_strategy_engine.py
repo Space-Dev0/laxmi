@@ -144,6 +144,8 @@ class LaxmiStrategyManager:
         self._quote_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="LaxmiQuotes")
         self._scan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LaxmiS1Scan")
         self._scan_in_flight: bool = False
+        self._auto_exit_failures: dict[str, dict] = {}
+        self._auto_hedge_failures: dict[str, dict] = {}
         self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._load_state()
@@ -193,6 +195,7 @@ class LaxmiStrategyManager:
             payload = {
                 "date": self._now_fn().strftime("%Y-%m-%d"),
                 "mode": "PAPER" if self.paper_trading else "LIVE",
+                "paused": bool(self.paused),
                 "daily_realized_pnl": round(self.daily_realized_pnl, 2),
                 "daily_losses_count": int(self.daily_losses_count),
                 "daily_loss_cap_reached": bool(self.daily_loss_cap_reached),
@@ -225,6 +228,7 @@ class LaxmiStrategyManager:
             expected_mode = "PAPER" if self.paper_trading else "LIVE"
             saved_mode = data.get("mode", expected_mode)
             if data.get("date") == today_str and saved_mode == expected_mode:
+                self.paused = bool(data.get("paused", False))
                 self.daily_realized_pnl = float(data.get("daily_realized_pnl", 0.0))
                 self.daily_losses_count = int(data.get("daily_losses_count", 0))
                 self.daily_loss_cap_reached = bool(
@@ -375,8 +379,82 @@ class LaxmiStrategyManager:
             self.trade_markers_log = self.trade_markers_log[:500]
         self._push_sse_payload("trade.executed", {"trade": marker}, persist=True)
 
+    def _live_broker_block_reason(self) -> str | None:
+        """Prevent LIVE orders or live state mutation when running on OfflineMConnect or awaiting OTP."""
+        if self.paper_trading:
+            return None
+        if getattr(self.mconnect, "is_offline_stub", False) or getattr(self.mconnect, "awaiting_otp", False):
+            return f"Live broker offline ({self.broker_auth_state}); complete daily OTP before LIVE trading."
+        if self.broker_auth_state != "CONNECTED":
+            return f"Broker auth state is {self.broker_auth_state}; complete daily OTP before LIVE trading."
+        return None
+
+    def set_paused(self, paused: bool) -> tuple[bool, str]:
+        """Pause or resume all automated entries, rotations, hedges, and automated exits."""
+        with self.lock:
+            self.paused = bool(paused)
+            self._save_state()
+        msg = (
+            "Bot paused (all automated orders halted; manual Square Off remains active)."
+            if self.paused
+            else "Bot resumed."
+        )
+        log.info(f"[{'PAUSED' if self.paused else 'RESUMED'}] {msg}")
+        self._push_sse_payload("health.updated", {"paused": self.paused}, persist=False)
+        return True, msg
+
+    def _is_auto_retry_blocked(self, store: dict[str, dict], pos_id: str) -> tuple[bool, str]:
+        with self.lock:
+            rec = store.get(pos_id)
+            if not rec:
+                return False, ""
+            if rec.get("blocked"):
+                return True, str(rec.get("last_error") or "repeated order failure")
+            if self._time_fn() < float(rec.get("next_ts") or 0.0):
+                return True, "cooldown active"
+            return False, ""
+
+    def _record_auto_failure(self, store: dict[str, dict], pos_id: str, action_label: str, err: str) -> None:
+        err_l = str(err or "").lower()
+        is_hard_rms = any(
+            k in err_l
+            for k in ("fund limit insufficient", "insufficient", "margin", "rms:", "order rejected", "session expired")
+        )
+        max_attempts = 2 if is_hard_rms else 3
+        with self.lock:
+            rec = store.get(pos_id) or {"count": 0, "next_ts": 0.0, "blocked": False, "last_error": ""}
+            count = int(rec.get("count", 0)) + 1
+            blocked = count >= max_attempts
+            cooldown = 30.0 * count
+            store[pos_id] = {
+                "count": count,
+                "next_ts": self._time_fn() + cooldown,
+                "blocked": blocked,
+                "last_error": str(err)[:220],
+            }
+        if blocked:
+            msg = (
+                f"Automated {action_label} HALTED for {pos_id} after {count} failed broker order(s): {err}. "
+                "Use manual Square Off or Drop if already closed on broker."
+            )
+            log.critical(f"[ORDER GUARD] {msg}")
+            self._push_sse_payload("order.halted", {"pos_id": pos_id, "action": action_label, "reason": msg}, persist=True)
+        else:
+            log.warning(
+                f"[ORDER GUARD] Automated {action_label} for {pos_id} failed ({count}/{max_attempts}: {err}); "
+                f"cooling down {cooldown:.0f}s."
+            )
+
+    def _clear_auto_failures(self, pos_id: str) -> None:
+        with self.lock:
+            self._auto_exit_failures.pop(pos_id, None)
+            self._auto_hedge_failures.pop(pos_id, None)
+
     def _can_open_new_trade(self) -> tuple[bool, str]:
-        """Universal pre-entry risk gate (capital loss shutdown & daily max losses cap)."""
+        """Universal pre-entry risk gate (live auth readiness, capital loss shutdown, daily max losses)."""
+        block_reason = self._live_broker_block_reason()
+        if block_reason:
+            return False, block_reason
         if self.shutdown_triggered:
             return False, f"Trading halted due to {int(round(self.max_capital_loss_pct))}% capital loss circuit breaker."
         if self.max_losses_per_day > 0 and (self.daily_loss_cap_reached or self.daily_losses_count >= self.max_losses_per_day):
@@ -506,6 +584,10 @@ class LaxmiStrategyManager:
         exch = contract["exchange"]
         tsym = contract["tradingsymbol"]
         token = int(contract["instrument_token"])
+        block_reason = self._live_broker_block_reason()
+        if block_reason:
+            log.warning(f"Blocked LIVE order {side} {tsym} ({tag}): {block_reason}")
+            return False, 0.0, block_reason
         cat_tick = self.catalog.get_tick_size(token=token) if token in self.catalog.by_token else 0.0
         tick_sz = cat_tick if cat_tick > 0 else float(contract.get("tick_size") or 0.05)
 
@@ -576,7 +658,7 @@ class LaxmiStrategyManager:
                     self._record_trade_marker(tsym, side, int(qty), float(fill_px), tag, order_id=str(oid or ""))
                 self._subscribe_tokens([token])
                 return True, fill_px, msg
-            if "IOC unfilled" not in msg:
+            if "ioc unfilled" not in msg.lower():
                 break
         return False, 0.0, last_msg
 
@@ -1385,7 +1467,7 @@ class LaxmiStrategyManager:
     # Manual Exit & Shutdown
     # ------------------------------------------------------------------
 
-    def exit_position(self, target: str = "ALL", reason: str = "MANUAL_EXIT") -> tuple[bool, str]:
+    def exit_position(self, target: str = "ALL", reason: str = "MANUAL_EXIT", manual: bool = True) -> tuple[bool, str]:
         target_up = target.strip().upper()
         with self.lock:
             keys = list(self.positions.keys())
@@ -1401,6 +1483,11 @@ class LaxmiStrategyManager:
         summaries = []
         errors = []
         for pos_id in matched:
+            if not manual:
+                skip, skip_why = self._is_auto_retry_blocked(self._auto_exit_failures, pos_id)
+                if skip:
+                    errors.append(f"{pos_id}: auto-exit paused ({skip_why})")
+                    continue
             with self.lock:
                 pos = self.positions.get(pos_id)
             if not pos:
@@ -1435,8 +1522,12 @@ class LaxmiStrategyManager:
                     self._save_state()
 
             if failed_legs:
-                errors.append(f"{pos_id}: {', '.join(failed_legs)}")
+                err_txt = ", ".join(failed_legs)
+                if not manual:
+                    self._record_auto_failure(self._auto_exit_failures, pos_id, "exit", err_txt)
+                errors.append(f"{pos_id}: {err_txt}")
             else:
+                self._clear_auto_failures(pos_id)
                 summaries.append(f"{pos_id} (P&L Rs.{prior_realized + total_closed_pnl:+,.2f})")
 
         if errors and not summaries:
@@ -1455,6 +1546,8 @@ class LaxmiStrategyManager:
             ]
             for k in matched:
                 self.positions.pop(k, None)
+                self._auto_exit_failures.pop(k, None)
+                self._auto_hedge_failures.pop(k, None)
             if matched:
                 self._save_state()
         if not matched:
@@ -1482,6 +1575,8 @@ class LaxmiStrategyManager:
             self.s1_reentry_watch.clear()
             self.last_candle_ts.clear()
             self.last_scan_ts = 0.0
+            self._auto_exit_failures.clear()
+            self._auto_hedge_failures.clear()
             self.peak_capital_deployed = sum(float(p.get("capital_deployed") or 0.0) for p in self.positions.values())
             self._save_state()
 
@@ -1496,8 +1591,16 @@ class LaxmiStrategyManager:
         self._rollover_ist_day_if_needed(now)
         hm = now.strftime("%H:%M")
 
+        # Do not run live evaluations or place live orders while still on offline OTP stub
+        if self._live_broker_block_reason() is not None:
+            return
+
         # Refresh all open position MTM quotes OUTSIDE self.lock (parallelized for REST fallback)
         mtms = self._refresh_all_positions_mtm()
+
+        # When paused, keep MTM fresh for dashboards/charts but halt ALL automated entries, exits, hedges, and rotations
+        if self.paused:
+            return
 
         # Global capital loss shutdown guard (uses configured total_capital_limit when set so sequential S1+S4 rollover doesn't inflate limit)
         tot_limit = float(self.defaults.get("total_capital_limit") or 0.0)
@@ -1511,7 +1614,7 @@ class LaxmiStrategyManager:
                 pct_lbl = int(round(self.max_capital_loss_pct))
                 log.critical(f"[CIRCUIT BREAKER] Net day P&L Rs.{net_day:,.2f} breached -{pct_lbl}% limit (Rs.{loss_limit:,.2f}). Closing ALL & shutting down.")
                 self.shutdown_triggered = True
-                self.exit_position("ALL", reason=f"MAX_CAPITAL_LOSS_{pct_lbl}PCT")
+                self.exit_position("ALL", reason=f"MAX_CAPITAL_LOSS_{pct_lbl}PCT", manual=False)
                 return
 
         # Optional morning-session square-off for Strategy 1 before Strategy 4 afternoon session starts
@@ -1524,7 +1627,7 @@ class LaxmiStrategyManager:
                     self._save_state()
             for pid in s1_ids:
                 log.info(f"[S1 SESSION END {s1_session_end}] Squaring off {pid} to release capital for afternoon session.")
-                self.exit_position(pid, reason=f"S1_SESSION_END_{s1_session_end}")
+                self.exit_position(pid, reason=f"S1_SESSION_END_{s1_session_end}", manual=False)
 
         # Hard EOD square-off at 15:15
         if hm >= self.eod_time and not self.eod_done_today:
@@ -1533,7 +1636,7 @@ class LaxmiStrategyManager:
             self.eod_done_today = True
             if has_pos:
                 log.info(f"[EOD {self.eod_time}] Squaring off all active positions.")
-                self.exit_position("ALL", reason=f"EOD_{self.eod_time}")
+                self.exit_position("ALL", reason=f"EOD_{self.eod_time}", manual=False)
             return
 
         # Periodic Strategy 1 & Strategy 4 Scanners (non-blocking S1 scan when background monitor is active)
@@ -1565,10 +1668,10 @@ class LaxmiStrategyManager:
             raw_pos_sl = pos_cfg.get("max_loss_pct")
             pos_sl_pct = float(raw_pos_sl) if raw_pos_sl is not None else (self.max_capital_loss_pct if strat != "S4" else 0.0)
             if pos_sl_pct > 0 and net_pct <= -pos_sl_pct:
-                self.exit_position(pos_id, reason=f"MAX_LOSS_{int(round(pos_sl_pct))}PCT")
+                self.exit_position(pos_id, reason=f"MAX_LOSS_{int(round(pos_sl_pct))}PCT", manual=False)
                 continue
 
-            if strat == "S1":
+            if strat == "S1" and not self.paused:
                 self._monitor_strategy_1(pos, net_pct)
             elif strat == "S2" and not self.paused:
                 self._monitor_strategy_2(pos, net_pct)
@@ -1728,7 +1831,7 @@ class LaxmiStrategyManager:
                 self._save_state()
 
         if new_sl is not None and cur_ltp <= new_sl:
-            self.exit_position(pos["id"], reason=f"PROFIT_LOCK_SL_{new_sl:.2f}")
+            self.exit_position(pos["id"], reason=f"PROFIT_LOCK_SL_{new_sl:.2f}", manual=False)
             return True
         return False
 
@@ -1756,8 +1859,12 @@ class LaxmiStrategyManager:
 
         runner_sl = pos.get("runner_sl_price")
         if runner_sl is not None and cur_ltp <= float(runner_sl):
-            self.exit_position(pos_id, reason=f"MULTI_LOT_TRAIL_SL_{float(runner_sl):.2f}")
+            self.exit_position(pos_id, reason=f"MULTI_LOT_TRAIL_SL_{float(runner_sl):.2f}", manual=False)
             return True
+
+        skip_auto, _ = self._is_auto_retry_blocked(self._auto_exit_failures, pos_id)
+        if skip_auto:
+            return False
 
         ladder = self._multi_lot_ladder()
         stage = int(pos.get("multi_lot_stage", 0))
@@ -1773,14 +1880,16 @@ class LaxmiStrategyManager:
             if leg_pct < book_pct:
                 break
             if open_lots <= 1 or sl_mult is None:
-                self.exit_position(pos_id, reason=f"MULTI_LOT_FINAL_TARGET_{int(book_pct)}PCT")
+                self.exit_position(pos_id, reason=f"MULTI_LOT_FINAL_TARGET_{int(book_pct)}PCT", manual=False)
                 return True
 
-            ok_p, fill_px, part_pnl, _ = self._partial_close_leg(
+            ok_p, fill_px, part_pnl, err_p = self._partial_close_leg(
                 main_leg, lot_size, f"MULTI_LOT_LEG_{stage + 1}_{int(book_pct)}PCT", f"{tag_prefix}_L{stage + 1}"
             )
             if not ok_p:
+                self._record_auto_failure(self._auto_exit_failures, pos_id, "partial_close", err_p)
                 break
+            self._clear_auto_failures(pos_id)
 
             hedge = pos.get("hedge_leg")
             ok_hp, h_close_qty, h_part_pnl = False, 0, 0.0
@@ -1824,6 +1933,7 @@ class LaxmiStrategyManager:
             self.exit_position(
                 pos["id"],
                 reason=f"HOLD_{int(round(self.max_hold_minutes))}M_BELOW_{pct_lbl}PCT",
+                manual=False,
             )
             return True
         return False
@@ -1845,7 +1955,7 @@ class LaxmiStrategyManager:
             if self._update_and_check_profit_lock(pos):
                 return
             if net_pct >= tp_pct:
-                self.exit_position(pos_id, reason=f"TARGET_{int(tp_pct)}PCT")
+                self.exit_position(pos_id, reason=f"TARGET_{int(tp_pct)}PCT", manual=False)
                 return
 
         if self._check_max_hold_exit(pos, net_pct):
@@ -1853,11 +1963,12 @@ class LaxmiStrategyManager:
 
         main_leg = pos.get("main_leg")
         main_opt = str((main_leg or {}).get("opt_type") or pos.get("opt_type") or "CE").upper()
-        if main_leg and self.s1_cfg.get("hedge_enabled", True) and pos.get("hedge_leg") is None:
+        if main_leg and self.s1_cfg.get("hedge_enabled", True) and pos.get("hedge_leg") is None and not self.paused:
+            skip_h, _ = self._is_auto_retry_blocked(self._auto_hedge_failures, pos_id)
             drop_pct = float(self.s1_cfg.get("hedge_trigger_drop_pct", 12.5))
             cur_ltp = float(main_leg.get("last_ltp") or main_leg["entry_price"])
             leg_pct = ((cur_ltp - float(main_leg["entry_price"])) / float(main_leg["entry_price"])) * 100.0
-            if leg_pct <= -drop_pct or net_pct <= -drop_pct:
+            if not skip_h and (leg_pct <= -drop_pct or net_pct <= -drop_pct):
                 spot = self._get_spot_price(pos["symbol"])
                 otm_depth = int(self.s1_cfg.get("hedge_otm_depth", 1))
                 # Mirror hedge on any side: OTM-1 PE for CE, OTM-1 CE for PE
@@ -1879,8 +1990,12 @@ class LaxmiStrategyManager:
                             fit_lots = int(rem_budget // h_unit)
                             h_qty = fit_lots * h_lot_sz
                     if h_qty > 0:
-                        ok, h_px, _ = self._execute_leg_order(h_contract, "BUY", h_qty, f"S1_OTM{otm_depth}_HEDGE")
-                        if ok:
+                        ok, h_px, h_msg = self._execute_leg_order(h_contract, "BUY", h_qty, f"S1_OTM{otm_depth}_HEDGE")
+                        if not ok:
+                            self._record_auto_failure(self._auto_hedge_failures, pos_id, "hedge", h_msg)
+                        else:
+                            with self.lock:
+                                self._auto_hedge_failures.pop(pos_id, None)
                             h_cap = round(h_px * h_qty, 2)
                             with self.lock:
                                 pos["hedge_leg"] = {
@@ -1924,7 +2039,7 @@ class LaxmiStrategyManager:
             if cross_dir == exit_cross and self.last_candle_ts.get(pos_id) != bar_ts:
                 self.last_candle_ts[pos_id] = bar_ts
                 rsn_prefix = ("BEAR_EXIT" if main_opt == "CE" else "BULL_EXIT") if reentry_mode else "FIRST_ROT"
-                ok, _ = self.exit_position(pos_id, reason=f"{rsn_prefix}_{cross_rsn}")
+                ok, _ = self.exit_position(pos_id, reason=f"{rsn_prefix}_{cross_rsn}", manual=False)
                 if ok and reentry_mode:
                     re_done = int(pos.get("reentries_done", 0))
                     max_re = int(self.s1_cfg.get("max_reentries_per_symbol", 1))
@@ -2326,7 +2441,7 @@ class LaxmiStrategyManager:
         pos_id = pos["id"]
         exit_hm = str(self.s4_cfg.get("exit_time", "15:15"))
         if hm >= exit_hm:
-            self.exit_position(pos_id, reason=f"S4_EOD_{exit_hm}")
+            self.exit_position(pos_id, reason=f"S4_EOD_{exit_hm}", manual=False)
             return
 
         target_pts = float(self.s4_cfg.get("target_option_points", 0.0))
@@ -2339,7 +2454,7 @@ class LaxmiStrategyManager:
         last_ltp = float(main_leg.get("last_ltp", entry_px))
         opt_pts = last_ltp - entry_px
         if target_pts > 0 and opt_pts >= target_pts and (mins_held < early_mins or not early_only):
-            self.exit_position(pos_id, reason=f"S4_TP_{int(target_pts)}PTS")
+            self.exit_position(pos_id, reason=f"S4_TP_{int(target_pts)}PTS", manual=False)
             return
 
         ml_enabled = bool(self.s4_cfg.get("multi_lot_trailing_enabled", True))
@@ -2383,10 +2498,10 @@ class LaxmiStrategyManager:
         close_5m = float(binfo["close_5m"])
         if sl_enabled and cur_sl is not None:
             if opt_type == "CE" and close_5m <= cur_sl:
-                self.exit_position(pos_id, reason=f"S4_SL_30M_LOW_{cur_sl:.1f}")
+                self.exit_position(pos_id, reason=f"S4_SL_30M_LOW_{cur_sl:.1f}", manual=False)
                 return
             if opt_type == "PE" and close_5m >= cur_sl:
-                self.exit_position(pos_id, reason=f"S4_SL_30M_HIGH_{cur_sl:.1f}")
+                self.exit_position(pos_id, reason=f"S4_SL_30M_HIGH_{cur_sl:.1f}", manual=False)
                 return
 
         bypass_ema = bool(self.s4_cfg.get("bypass_ema_after_l1", True))
@@ -2400,7 +2515,7 @@ class LaxmiStrategyManager:
             cross_dir, cross_rsn, _ = evaluate_ema_crossover(df, confirm_mode=exit_mode)
             want_exit = "BEARISH" if opt_type == "CE" else "BULLISH"
             if cross_dir == want_exit:
-                self.exit_position(pos_id, reason=f"S4_EMA_{cross_rsn}")
+                self.exit_position(pos_id, reason=f"S4_EMA_{cross_rsn}", manual=False)
 
     # ------------------------------------------------------------------
     # Lifecycle & Status Dashboard
@@ -2447,6 +2562,8 @@ class LaxmiStrategyManager:
             self._candle_cache.clear()
             self.broker_auth_state = "CONNECTED"
             self.broker_auth_error = None
+            self._auto_exit_failures.clear()
+            self._auto_hedge_failures.clear()
         if ticker is not None:
             self.set_ticker(ticker)
         self._push_sse_payload("health.updated", {"broker_auth_state": self.broker_auth_state}, persist=False)

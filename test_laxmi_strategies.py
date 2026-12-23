@@ -2938,3 +2938,206 @@ def test_two_day_intraday_backtest_timing_arrows_and_notifications(base_cfg, sam
     assert any(m["side"] == "SELL" and m["strategy"] == "S1" for m in bundle_hal["markers"])
 
 
+def test_live_offline_stub_blocked_when_awaiting_otp(sample_csv, base_cfg, tmp_path):
+    """Ensure headless AWAITING_OTP OfflineMConnect cannot open phantom LIVE positions or run live monitor orders."""
+    from laxmi_opencharts_bridge import OfflineMConnect
+
+    base_cfg["defaults"]["paper_trading"] = False
+    stub = OfflineMConnect(base_cfg)
+    stub.awaiting_otp = True
+
+    calls = {"orders": 0}
+    orig_place = stub.place_order
+
+    def counting_place(*args, **kwargs):
+        calls["orders"] += 1
+        return orig_place(*args, **kwargs)
+
+    stub.place_order = counting_place
+
+    mgr = LaxmiStrategyManager(
+        stub,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "live_state.json"),
+    )
+    mgr.broker_auth_state = "AWAITING_OTP"
+
+    ok1, msg1 = mgr.run_strategy_1_scan(force=True)
+    ok4, msg4 = mgr.run_strategy_4_scan(force=True)
+    ok2, msg2 = mgr.enter_manual_option("ABB", "CE", lots=1)
+    mgr.evaluate_once()
+
+    assert not ok1 and "otp" in msg1.lower()
+    assert not ok4 and "otp" in msg4.lower()
+    assert not ok2 and "otp" in msg2.lower()
+    assert mgr.positions == {}
+    assert calls["orders"] == 0
+
+
+def test_pause_halts_all_live_s1_orders_and_persists(sample_csv, base_cfg, tmp_path, monkeypatch):
+    """Pausing bot halts ALL automated S1 hedges, SLs, targets, and scans while keeping manual Square Off working."""
+    base_cfg["defaults"]["paper_trading"] = False
+    base_cfg["defaults"]["scan_refresh_seconds"] = 1
+    base_cfg["strategy_1_auto_call"].update({
+        "lots_per_position": 2,
+        "require_rising_adx": False,
+        "adx_lot_scaling": False,
+        "max_entry_adx": 0.0,
+        "min_entry_atr_pct": 0.0,
+        "hedge_enabled": True,
+        "hedge_trigger_drop_pct": 12.5,
+        "profit_target_pct": 50.0,
+    })
+
+    prices = {
+        "ABB-EQ": 7400.0,
+        "ABB26DECFUT": 7410.0,
+        "ABB26DEC7400CE": 100.0,
+        "ABB26DEC7200PE": 40.0,
+    }
+    now_bar = datetime(2026, 12, 23, 9, 50, tzinfo=IST)
+    candles = [
+        [(now_bar - timedelta(minutes=5 * (29 - i))).isoformat(), 7400.0, 7405.0, 7395.0, 7400.0 + i, 1000]
+        for i in range(30)
+    ]
+    mc = FakeMConnect(prices=prices, candles=candles)
+    state_path = str(tmp_path / "live_pause_state.json")
+    t_now = [1000.0]
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=state_path,
+        now_fn=lambda: datetime(2026, 12, 23, 9, 55, tzinfo=IST),
+        time_fn=lambda: t_now[0],
+    )
+    monkeypatch.setattr(mgr.chartink, "fetch_screener_candidates", lambda url: [{"nsecode": "ABB", "per_chg": 2.0}])
+    ok, _ = mgr.run_strategy_1_scan(force=True)
+    assert ok and "S1:ABB" in mgr.positions
+    orders_after_entry = len(mc.orders)
+
+    ok_p, _ = mgr.set_paused(True)
+    assert ok_p and mgr.paused is True
+
+    # Reload into a new manager -> paused state must persist across restarts
+    mgr_reloaded = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=state_path,
+        now_fn=lambda: datetime(2026, 12, 23, 10, 0, tzinfo=IST),
+        time_fn=lambda: t_now[0],
+    )
+    assert mgr_reloaded.paused is True
+
+    # Drop option -30% (would trigger BOTH -20% SL and -12.5% OTM1 hedge if unpaused)
+    prices["ABB26DEC7400CE"] = 70.0
+    t_now[0] += 10.0
+    mgr_reloaded.evaluate_once()
+    assert len(mc.orders) == orders_after_entry
+    assert "S1:ABB" in mgr_reloaded.positions
+    assert mgr_reloaded.positions["S1:ABB"]["hedge_leg"] is None
+
+    # Spike option +70% (would trigger TARGET / multi-lot exit if unpaused)
+    prices["ABB26DEC7400CE"] = 170.0
+    t_now[0] += 10.0
+    mgr_reloaded.evaluate_once()
+    assert len(mc.orders) == orders_after_entry
+
+    # Manual Square Off still executes even while paused
+    ok_exit, _ = mgr_reloaded.exit_position("S1:ABB", reason="MANUAL_SQUARE_OFF")
+    assert ok_exit and "S1:ABB" not in mgr_reloaded.positions
+    assert len(mc.orders) == orders_after_entry + 1
+
+
+def test_auto_exit_and_empty_oid_guards_stop_infinite_retry_storm(sample_csv, base_cfg, tmp_path):
+    """Repeated RMS rejections halt automated retries after backoff instead of firing every 5s tick."""
+    from market_utils import verify_order_fill
+
+    base_cfg["defaults"]["paper_trading"] = False
+    base_cfg["strategy_1_auto_call"].update({
+        "enabled": False,
+        "lots_per_position": 1,
+        "hedge_enabled": False,
+    })
+
+    prices = {
+        "ABB-EQ": 7400.0,
+        "ABB26DECFUT": 7410.0,
+        "ABB26DEC7400CE": 100.0,
+    }
+    mc = FakeMConnect(prices=prices)
+    mc.get_order_book = lambda: MockResp({"status": "success", "data": []})
+
+    # Real mStock with get_order_book returning empty order_id must NOT be assumed filled
+    ok_empty, _, msg_empty = verify_order_fill(mc, "", 100.0, 125)
+    assert ok_empty is False and "order_id" in msg_empty
+
+    t_now = [2000.0]
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "retry_guard.json"),
+        now_fn=lambda: datetime(2026, 12, 23, 10, 5, tzinfo=IST),
+        time_fn=lambda: t_now[0],
+    )
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB",
+        "strategy": "S1",
+        "symbol": "ABB",
+        "opt_type": "CE",
+        "fut_token": 58879,
+        "fut_symbol": "ABB26DECFUT",
+        "lots": 1,
+        "lot_size": 125,
+        "capital_deployed": 12500.0,
+        "realized_pnl": 0.0,
+        "entry_ts": 1900.0,
+        "entry_time": "10:00",
+        "main_leg": {
+            "exchange": "NFO",
+            "tradingsymbol": "ABB26DEC7400CE",
+            "token": 70131,
+            "tick_size": 0.05,
+            "opt_type": "CE",
+            "side": "BUY",
+            "lot_size": 125,
+            "qty": 125,
+            "entry_price": 100.0,
+            "last_ltp": 70.0,
+        },
+        "hedge_leg": None,
+    }
+
+    sell_attempts = {"count": 0}
+
+    def rms_reject_place(**kwargs):
+        sell_attempts["count"] += 1
+        mc.orders.append(kwargs)
+        raise RuntimeError("RMS:FUND LIMIT INSUFFICIENT,AVAILABLE FUND =2740.43")
+
+    mc.place_order = rms_reject_place
+    prices["ABB26DEC7400CE"] = 70.0  # -30% triggers MAX_LOSS_20PCT
+
+    # Simulate 10 monitor ticks every 5 seconds -> only 1st attempt runs at t=2000, 2nd after 30s cooldown, then HALTED
+    for i in range(12):
+        t_now[0] = 2000.0 + i * 5.0
+        mgr.evaluate_once()
+
+    assert sell_attempts["count"] == 2
+    assert mgr._auto_exit_failures["S1:ABB"]["blocked"] is True
+    assert any(e.get("type") == "order.halted" for e in mgr.get_events_since(0))
+
+    # Even waiting another 5 minutes keeps automated retries halted until manually resolved/dropped
+    t_now[0] += 300.0
+    mgr.evaluate_once()
+    assert sell_attempts["count"] == 2
+
+    ok_drop, _ = mgr.drop_position("S1:ABB")
+    assert ok_drop and "S1:ABB" not in mgr.positions
+    assert "S1:ABB" not in mgr._auto_exit_failures
+
+
+

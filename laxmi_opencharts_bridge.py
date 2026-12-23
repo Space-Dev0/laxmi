@@ -809,11 +809,9 @@ class LaxmiOpenChartsBridge:
         if action == "scan":
             return self.mgr.run_strategy_1_scan(force=True)
         if action == "pause":
-            self.mgr.paused = True
-            return True, "Bot paused."
+            return self.mgr.set_paused(True)
         if action == "resume":
-            self.mgr.paused = False
-            return True, "Bot resumed."
+            return self.mgr.set_paused(False)
         if action == "paper":
             self.mgr.paper_trading = bool(body.get("enabled", True))
             return True, f"Mode set to {'PAPER' if self.mgr.paper_trading else 'LIVE'}."

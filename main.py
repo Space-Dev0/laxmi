@@ -317,11 +317,11 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
         ok, msg = mgr.run_strategy_4_scan(force=True)
         print(f">> [{'OK' if ok else 'INFO'}] {msg}")
     elif cmd == "pause":
-        mgr.paused = True
-        print(">> [PAUSED] Automated entries & rotations paused.")
+        _, msg = mgr.set_paused(True)
+        print(f">> [PAUSED] {msg}")
     elif cmd == "resume":
-        mgr.paused = False
-        print(">> [RESUMED] Automated entries & rotations resumed.")
+        _, msg = mgr.set_paused(False)
+        print(f">> [RESUMED] {msg}")
     elif cmd == "paper":
         arg = parts[1].lower() if len(parts) > 1 else ""
         if arg == "on":
