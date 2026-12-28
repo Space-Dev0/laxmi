@@ -1660,10 +1660,11 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s1["session_square_off_time"] == ""
     assert live_s1["max_loss_pct"] == 20.0
     assert live_s1["autofit_lots_to_budget"] is True
+    assert live_s1["next_month_fallback_on_reject"] is True
     live_s4 = live_cfg["strategy_4_afternoon_ratio"]
     assert live_s4["underlyings"] == ["BANKNIFTY"]
     assert not live_s4.get("exclusive_groups")
-    assert live_s4["entry_cutoff_time"] == "12:45"
+    assert live_s4["entry_cutoff_time"] == "12:55"
     assert live_s4["lots"] == 4
     assert live_s4["max_lots_per_position"] == 4
     assert live_s4["max_total_capital_budget"] == 200000.0
@@ -3409,6 +3410,100 @@ def test_websocket_keepalive_ping_and_index_heartbeat_tokens(base_cfg, sample_cs
     ok_stub, msg_stub = mgr_stub.set_paper_trading(False)
     assert ok_stub is False and "OfflineMConnect" in msg_stub
     assert mgr_stub.paper_trading is True
+
+
+def test_strategy_1_next_month_atm_fallback_on_broker_rejection(base_cfg, tmp_path, monkeypatch):
+    """If current-month ATM CE/PE is rejected by broker, S1 retries next-month ATM CE/PE automatically."""
+    import copy
+    import laxmi_strategy_engine as eng
+
+    exp_cur = (datetime.now(tz=IST).date() + timedelta(days=1)).strftime("%Y-%m-%d")
+    exp_nxt = (datetime.now(tz=IST).date() + timedelta(days=30)).strftime("%Y-%m-%d")
+    csv_p = tmp_path / "inst_2exp.csv"
+    csv_p.write_text(
+        "\n".join([
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+            "13,13,ABB-EQ,ABB INDIA LTD,, , ,0.05,1,EQ,NSE,NSE",
+            f"58879,58879,ABB26DECFUT,ABB,,{exp_cur},0,0.05,125,XX,NFO,NFO",
+            f"70131,70131,ABB26DEC7400CE,ABB,,{exp_cur},7400,0.05,125,CE,NFO,NFO",
+            f"70152,70152,ABB26DEC7500PE,ABB,,{exp_cur},7500,0.05,125,PE,NFO,NFO",
+            f"80131,80131,ABB27JAN7400CE,ABB,,{exp_nxt},7400,0.05,125,CE,NFO,NFO",
+            f"80152,80152,ABB27JAN7500PE,ABB,,{exp_nxt},7500,0.05,125,PE,NFO,NFO",
+        ]),
+        encoding="utf-8",
+    )
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["defaults"]["paper_trading"] = False
+    cfg["strategy_1_auto_call"].update({
+        "enabled": True,
+        "option_strike_order": ["ATM"],
+        "next_month_fallback_on_reject": True,
+        "lots_per_position": 2,
+        "require_rising_adx": False,
+        "adx_lot_scaling": False,
+        "max_entry_adx": 0.0,
+        "min_entry_atr_pct": 0.0,
+        "hedge_enabled": True,
+        "hedge_trigger_drop_pct": 11.5,
+        "nifty_regime_filter_enabled": False,
+    })
+
+    prices = {
+        "ABB-EQ": 7400.0,
+        "ABB26DECFUT": 7405.0,
+        "ABB26DEC7400CE": 100.0,
+        "ABB26DEC7500PE": 50.0,
+        "ABB27JAN7400CE": 160.0,
+        "ABB27JAN7500PE": 90.0,
+    }
+    mc = FakeMConnect(prices=prices, candles=_trend_candles(7400.0, 2.0, 5.0))
+    calls = []
+
+    def _reject_cur_month_ord(**kw):
+        ts = kw["tradingsymbol"]
+        calls.append(ts)
+        if "26DEC" in ts:
+            return False, "", 0.0, "RMS: Expiry week physical delivery contract restricted"
+        return True, f"OID_{len(calls)}", float(kw["price"]), "OK"
+
+    monkeypatch.setattr(eng, "place_strategy_order", _reject_cur_month_ord)
+    mgr = eng.LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "nxt_exp_state.json"),
+        now_fn=lambda: datetime(2026, 12, 28, 10, 0, tzinfo=IST),
+    )
+    fut = mgr.catalog.get_current_month_future("ABB")
+    ok, msg = mgr._enter_strategy_1_option("ABB", fut, "CE")
+    assert ok is True, msg
+    assert calls == ["ABB26DEC7400CE", "ABB27JAN7400CE"]
+    pos = mgr.positions["S1:ABB"]
+    assert pos["main_leg"]["tradingsymbol"] == "ABB27JAN7400CE"
+    assert pos["main_leg"]["expiry"] == exp_nxt
+
+    # When main_leg drops >= 11.5%, mirror hedge stays aligned in next month (ABB27JAN7500PE)
+    prices["ABB27JAN7400CE"] = 135.0
+    mgr.evaluate_once()
+    assert pos["hedge_leg"] is not None
+    assert pos["hedge_leg"]["tradingsymbol"] == "ABB27JAN7500PE"
+    assert pos["hedge_leg"]["expiry"] == exp_nxt
+
+    # When broker auth is blocked (AWAITING_OTP), next-month retry must NOT fire
+    mgr2 = eng.LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "otp_blk_state.json"),
+        now_fn=lambda: datetime(2026, 12, 28, 10, 5, tzinfo=IST),
+    )
+    mgr2.broker_auth_state = "AWAITING_OTP"
+    calls.clear()
+    ok2, msg2 = mgr2._enter_strategy_1_option("ABB", fut, "PE")
+    assert ok2 is False and "OTP" in msg2
+    assert calls == []
+
 
 
 

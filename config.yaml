@@ -215,6 +215,7 @@ strategy_1_auto_call:
   initial_option_type: "CE"             # Fallback if nifty_regime_filter_enabled is false
   option_strike_order:                  # Strict ATM-only (best PF & lowest DD across 10 sessions)
     - "ATM"
+  next_month_fallback_on_reject: true   # If current-month ATM CE/PE is rejected by broker, retry next-month ATM CE/PE
   lots_per_position: 3                  # Base target lots (2-3 lots autofitted to available capital)
   max_lots_per_position: 3              # Hard cap: 3 lots max per S1 trade (fits cleanly in Rs. 2L pool)
   max_open_positions: 4
@@ -307,7 +308,7 @@ strategy_3_hedge_position:
 # ==============================================================================
 # STRATEGY 4: MULTI-INDEX 30m BASE BREAKOUT 3-4 LOT TRAILING (12:15 PM - 3:15 PM)
 # ==============================================================================
-# - Schedule           : 12:15 PM - 12:45 PM entries -> 3:15 PM EOD square-off (avoids 13:xx chop)
+# - Schedule           : 12:15 PM - 12:55 PM entries -> 3:15 PM EOD square-off (avoids 13:xx chop)
 # - Universe & Slots   : BANKNIFTY only -> max 1 index/day (Skip 0DTE)
 # - Position Size      : Max 3-4 Lots ATM CE/PE per index (`lots: 4`, auto-fits remaining free capital of Rs. 2,00,000 pool)
 # - Base + Entry Rules : Prev 30m bar range <= 0.25% (tight coiling base), then:
@@ -325,7 +326,7 @@ strategy_4_afternoon_ratio:
     - "BANKNIFTY"
   regime_symbol: "NIFTY"
   entry_start_time: "12:15"
-  entry_cutoff_time: "12:45"            # Avoid losing 13:xx late-afternoon entries
+  entry_cutoff_time: "12:55"            # Avoid losing 13:xx late-afternoon entries
   exit_time: "15:15"
   strike_mode: "ATM"
   lots: 4                               # Target max 4 lots per index (auto-fits 4 -> 3 -> 2 -> 1 to available capital)

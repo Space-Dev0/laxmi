@@ -247,6 +247,16 @@ class InstrumentCatalog:
         recs = self.options_by_name.get(symbol.strip().upper(), [])
         return recs[0]["expiry"] if recs else None
 
+    def get_option_expiries(self, symbol: str) -> list[str]:
+        """Return active option expiry date strings (YYYY-MM-DD) sorted earliest-first."""
+        recs = self.options_by_name.get(symbol.strip().upper(), [])
+        seen: list[str] = []
+        for r in recs:
+            exp = r.get("expiry")
+            if exp and exp not in seen:
+                seen.append(exp)
+        return seen
+
     def pick_option_contract(
         self,
         symbol: str,

@@ -1088,6 +1088,61 @@ class LaxmiStrategyManager:
             raw = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX"]
         return {str(x).strip().upper() for x in raw if str(x).strip()}
 
+    def _pick_s1_contract_for_expiry(
+        self,
+        sym: str,
+        opt_type: str,
+        spot: float,
+        strike_order: list[str],
+        lots: int,
+        rem_budget: float | None,
+        per_lot_limit: float,
+        autofit_budget: bool,
+        expiry: str | None,
+    ) -> tuple[dict | None, dict | None, str | None, int]:
+        """Select highest-priority S1 strike matching expiry, quote, lot autofit, and capital cap."""
+        for smode in strike_order:
+            c = self.catalog.pick_option_contract(sym, opt_type, spot, smode, expiry=expiry)
+            if not c:
+                continue
+            q, _ = self._get_live_quote("NFO", c["tradingsymbol"], int(c["instrument_token"]))
+            if not q:
+                continue
+            px = extract_execution_price(q, "BUY", self.order_price_type, float(c["tick_size"]))
+            unit_cap = px * int(c["lot_size"])
+            lots_use = lots
+            if rem_budget is not None and (unit_cap * lots_use) > rem_budget:
+                lots_use = int(rem_budget // unit_cap) if (autofit_budget and unit_cap > 0) else 0
+            if lots_use < 1:
+                continue
+            cap = unit_cap * lots_use
+            if cap <= (per_lot_limit * lots_use):
+                if lots_use < lots:
+                    log.info(
+                        f"[S1 {opt_type}] Autofit {sym} ({c.get('expiry')}): {lots}L -> {lots_use}L "
+                        f"to fit free capital Rs.{rem_budget:,.0f}"
+                    )
+                return c, q, smode, lots_use
+        return None, None, None, lots
+
+    def _fit_hedge_qty(
+        self,
+        contract: dict,
+        target_qty: int,
+        fallback_lot_sz: int,
+        rem_budget: float | None,
+    ) -> tuple[int, int]:
+        """Compute budget-fitted hedge lot quantity for contract."""
+        h_lot_sz = int(contract.get("lot_size") or fallback_lot_sz or 1)
+        h_qty = int(target_qty)
+        h_tick, _ = self._get_live_quote("NFO", contract["tradingsymbol"], int(contract["instrument_token"]))
+        if h_tick and rem_budget is not None:
+            h_est_px = extract_execution_price(h_tick, "BUY", self.order_price_type, float(contract["tick_size"]))
+            h_unit = h_est_px * h_lot_sz
+            if h_unit > 0 and (h_est_px * h_qty) > rem_budget:
+                h_qty = int(rem_budget // h_unit) * h_lot_sz
+        return h_lot_sz, h_qty
+
     def _enter_strategy_1_option(
         self,
         sym: str,
@@ -1125,36 +1180,11 @@ class LaxmiStrategyManager:
         if not spot:
             return False, f"Spot unavailable for {sym}"
 
-        chosen_contract = None
-        chosen_quote = None
-        chosen_mode = None
-        chosen_lots = lots
-        for smode in strike_order:
-            c = self.catalog.pick_option_contract(sym, opt_type, spot, smode)
-            if not c:
-                continue
-            q, _ = self._get_live_quote("NFO", c["tradingsymbol"], int(c["instrument_token"]))
-            if not q:
-                continue
-            px = extract_execution_price(q, "BUY", self.order_price_type, float(c["tick_size"]))
-            unit_cap = px * int(c["lot_size"])
-            lots_use = lots
-            if rem_budget is not None and (unit_cap * lots_use) > rem_budget:
-                lots_use = int(rem_budget // unit_cap) if (autofit_budget and unit_cap > 0) else 0
-            if lots_use < 1:
-                continue
-            cap = unit_cap * lots_use
-            if cap <= (per_lot_limit * lots_use):
-                if lots_use < lots:
-                    log.info(
-                        f"[S1 {opt_type}] Autofit {sym}: {lots}L -> {lots_use}L "
-                        f"to fit free capital Rs.{rem_budget:,.0f}"
-                    )
-                chosen_contract = c
-                chosen_quote = q
-                chosen_mode = smode
-                chosen_lots = lots_use
-                break
+        expiries = self.catalog.get_option_expiries(sym)
+        primary_exp = expiries[0] if expiries else None
+        chosen_contract, chosen_quote, chosen_mode, chosen_lots = self._pick_s1_contract_for_expiry(
+            sym, opt_type, spot, strike_order, lots, rem_budget, per_lot_limit, autofit_budget, primary_exp
+        )
 
         if not chosen_contract:
             if rem_budget is not None and rem_budget < max_cap:
@@ -1171,8 +1201,30 @@ class LaxmiStrategyManager:
         qty = lot_sz * lots
         ok, entry_px, msg = self._execute_leg_order(chosen_contract, "BUY", qty, order_tag)
         if not ok:
-            log.warning(f"[S1 {opt_type}] Entry failed for {sym}: {msg}")
-            return False, msg
+            fallback_next = bool(self.s1_cfg.get("next_month_fallback_on_reject", True))
+            if fallback_next and len(expiries) >= 2 and not self._live_broker_block_reason():
+                next_exp = expiries[1]
+                log.warning(
+                    f"[S1 {opt_type}] Current month {chosen_contract['tradingsymbol']} rejected ({msg}); "
+                    f"trying next month expiry {next_exp} for {sym}."
+                )
+                nc, nq, nmode, nlots = self._pick_s1_contract_for_expiry(
+                    sym, opt_type, spot, strike_order, chosen_lots, rem_budget, per_lot_limit, autofit_budget, next_exp
+                )
+                if nc:
+                    nlot_sz = int(nc["lot_size"])
+                    nqty = nlot_sz * nlots
+                    ok2, entry_px2, msg2 = self._execute_leg_order(nc, "BUY", nqty, order_tag)
+                    if ok2:
+                        chosen_contract, chosen_quote, chosen_mode, lots = nc, nq, nmode, nlots
+                        lot_sz, qty, ok, entry_px, msg = nlot_sz, nqty, True, entry_px2, msg2
+                    else:
+                        msg = f"{msg} | Next-month ({nc['tradingsymbol']}) rejected: {msg2}"
+                else:
+                    msg = f"{msg} | Next-month ({next_exp}) unavailable/over budget"
+            if not ok:
+                log.warning(f"[S1 {opt_type}] Entry failed for {sym}: {msg}")
+                return False, msg
 
         cap_deployed = round(entry_px * qty, 2)
         hm = self._now_fn().strftime("%H:%M")
@@ -1201,6 +1253,7 @@ class LaxmiStrategyManager:
                     "token": int(chosen_contract["instrument_token"]),
                     "tick_size": float(chosen_contract["tick_size"]),
                     "opt_type": opt_type,
+                    "expiry": str(chosen_contract.get("expiry") or ""),
                     "strike_mode": chosen_mode,
                     "strike": float(chosen_contract["strike"]),
                     "side": "BUY",
@@ -2065,20 +2118,23 @@ class LaxmiStrategyManager:
                     h_type = "CE" if main_opt == "PE" else "PE"
                 else:
                     h_type = "CE" if main_opt == "PE" else cfg_h_type
-                h_contract = self.catalog.pick_option_contract(pos["symbol"], h_type, spot or main_leg["strike"], f"OTM{otm_depth}")
+                h_pref_exp = main_leg.get("expiry") or None
+                h_contract = self.catalog.pick_option_contract(pos["symbol"], h_type, spot or main_leg["strike"], f"OTM{otm_depth}", expiry=h_pref_exp)
                 if h_contract:
-                    h_lot_sz = int(h_contract.get("lot_size") or lot_size or 1)
-                    h_qty = int(main_leg["qty"])
                     rem_budget = self._available_budget_for_strategy(self.s1_cfg, "S1")
-                    h_tick, _ = self._get_live_quote("NFO", h_contract["tradingsymbol"], int(h_contract["instrument_token"]))
-                    if h_tick and rem_budget is not None:
-                        h_est_px = extract_execution_price(h_tick, "BUY", self.order_price_type, float(h_contract["tick_size"]))
-                        h_unit = h_est_px * h_lot_sz
-                        if h_unit > 0 and (h_est_px * h_qty) > rem_budget:
-                            fit_lots = int(rem_budget // h_unit)
-                            h_qty = fit_lots * h_lot_sz
+                    h_lot_sz, h_qty = self._fit_hedge_qty(h_contract, int(main_leg["qty"]), lot_size, rem_budget)
                     if h_qty > 0:
                         ok, h_px, h_msg = self._execute_leg_order(h_contract, "BUY", h_qty, f"S1_OTM{otm_depth}_HEDGE")
+                        if not ok and bool(self.s1_cfg.get("next_month_fallback_on_reject", True)) and not self._live_broker_block_reason():
+                            exps_h = self.catalog.get_option_expiries(pos["symbol"])
+                            if len(exps_h) >= 2 and h_contract.get("expiry") == exps_h[0]:
+                                nh_contract = self.catalog.pick_option_contract(pos["symbol"], h_type, spot or main_leg["strike"], f"OTM{otm_depth}", expiry=exps_h[1])
+                                if nh_contract:
+                                    nh_lot_sz, nh_qty = self._fit_hedge_qty(nh_contract, int(main_leg["qty"]), lot_size, rem_budget)
+                                    if nh_qty > 0:
+                                        nh_ok, nh_px, nh_msg = self._execute_leg_order(nh_contract, "BUY", nh_qty, f"S1_OTM{otm_depth}_HEDGE")
+                                        if nh_ok:
+                                            h_contract, h_lot_sz, h_qty, ok, h_px, h_msg = nh_contract, nh_lot_sz, nh_qty, True, nh_px, nh_msg
                         if not ok:
                             self._record_auto_failure(self._auto_hedge_failures, pos_id, "hedge", h_msg)
                         else:
@@ -2092,6 +2148,7 @@ class LaxmiStrategyManager:
                                     "token": int(h_contract["instrument_token"]),
                                     "tick_size": float(h_contract["tick_size"]),
                                     "opt_type": h_type,
+                                    "expiry": str(h_contract.get("expiry") or ""),
                                     "strike_mode": f"OTM{otm_depth}",
                                     "strike": float(h_contract["strike"]),
                                     "side": "BUY",
