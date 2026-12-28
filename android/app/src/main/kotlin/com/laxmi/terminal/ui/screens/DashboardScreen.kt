@@ -237,14 +237,19 @@ fun DashboardScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.align(Alignment.CenterVertically),
                         )
-                        OutlinedButton(onClick = { vm.scanNow() }, enabled = !state.isBusy) {
-                            Text("Scan S1 Now", maxLines = 1, softWrap = false)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = { vm.scanNow() }, enabled = !state.isBusy) {
+                                Text("Scan S1", maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(onClick = { vm.scanS3Now() }, enabled = !state.isBusy) {
+                                Text("Scan S3", maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                     listOf(
                         Triple("S1", "Strategy 1 • Auto Chartink Scanner + ADX/ATR", health?.strategies?.get("S1") ?: true),
                         Triple("S2", "Strategy 2 • ATM Option + 5m EMA Rotation", health?.strategies?.get("S2") ?: true),
-                        Triple("S3", "Strategy 3 • ITM-1 Hedge + Future Rotation", health?.strategies?.get("S3") ?: true),
+                        Triple("S3", "Strategy 3 • ITM-1 Hedge + Future (Auto/Manual BTST)", health?.strategies?.get("S3") ?: true),
                         Triple("S4", "Strategy 4 • BankNifty 30m Base Breakout", health?.strategies?.get("S4") ?: true),
                     ).forEach { (sid, desc, enabled) ->
                         Row(
@@ -413,7 +418,13 @@ fun DashboardScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                "${pos.id} • ${pos.lots} lot(s)",
+                                buildString {
+                                    append(pos.id)
+                                    append(" • ")
+                                    append(pos.lots)
+                                    append(" lot(s)")
+                                    if (pos.btst) append(" [BTST]")
+                                },
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.titleSmall,
                             )
@@ -433,7 +444,13 @@ fun DashboardScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                "Entered ${pos.entryTime ?: "-"} • Realized ₹${String.format(Locale.US, "%+.2f", pos.realizedPnl)}",
+                                buildString {
+                                    append("Entered ")
+                                    pos.entryDate?.let { d -> append("$d ") }
+                                    append(pos.entryTime ?: "-")
+                                    append(" • Realized ₹${String.format(Locale.US, "%+.2f", pos.realizedPnl)}")
+                                    pos.profitLockFloorPct?.let { f -> append(" • Lock ${String.format(Locale.US, "%+.1f%%", f)}") }
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.align(Alignment.CenterVertically),
                             )

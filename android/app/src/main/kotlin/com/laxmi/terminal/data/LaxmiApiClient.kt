@@ -128,6 +128,14 @@ class LaxmiApiClient(
     suspend fun runScan(baseUrl: String, token: String): Result<StrategyActionResponse> =
         postStrategyAction(baseUrl, token, buildJsonObject { put("action", "scan") })
 
+    suspend fun runS3Scan(baseUrl: String, token: String): Result<StrategyActionResponse> =
+        postStrategyAction(baseUrl, token, buildJsonObject { put("action", "scan3") })
+
+    fun closeConnections() {
+        runCatching { httpClient.dispatcher.cancelAll() }
+        runCatching { httpClient.connectionPool.evictAll() }
+    }
+
     suspend fun setPaused(baseUrl: String, token: String, paused: Boolean): Result<StrategyActionResponse> =
         postStrategyAction(baseUrl, token, buildJsonObject { put("action", if (paused) "pause" else "resume") })
 

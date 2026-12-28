@@ -1,6 +1,7 @@
 package com.laxmi.terminal.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.laxmi.terminal.data.LaxmiApiClient
@@ -206,6 +207,31 @@ class LaxmiViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update { it.copy(health = res.health ?: it.health, statusBanner = res.message, errorBanner = null) }
             }
             .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
+    }
+
+    fun scanS3Now() = runBusy {
+        api.runS3Scan(_ui.value.serverUrl, _ui.value.apiToken)
+            .onSuccess { res ->
+                _ui.update { it.copy(health = res.health ?: it.health, statusBanner = res.message, errorBanner = null) }
+            }
+            .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
+    }
+
+    fun disconnectAndClose(context: Context, onClosed: () -> Unit = {}) {
+        pollJob?.cancel()
+        pollJob = null
+        LaxmiSseService.disconnect(context)
+        api.closeConnections()
+        _ui.update {
+            it.copy(
+                isConnected = false,
+                isBusy = false,
+                sseServiceEnabled = false,
+                statusBanner = "Disconnected.",
+                errorBanner = null,
+            )
+        }
+        onClosed()
     }
 
     fun setPaused(paused: Boolean) = runBusy {

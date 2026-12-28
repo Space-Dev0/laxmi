@@ -1,6 +1,7 @@
 package com.laxmi.terminal
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
@@ -55,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,6 +111,8 @@ class MainActivity : ComponentActivity() {
 fun LaxmiAppShell(vm: LaxmiViewModel) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val activity = context as? Activity
+    val isLargeFont = LocalDensity.current.fontScale >= 1.35f
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -180,6 +185,43 @@ fun LaxmiAppShell(vm: LaxmiViewModel) {
                     }
                     IconButton(onClick = { vm.refreshAll() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                    }
+                    if (isLargeFont) {
+                        IconButton(
+                            onClick = {
+                                vm.disconnectAndClose(context) {
+                                    activity?.finishAndRemoveTask()
+                                }
+                            },
+                        ) {
+                            Icon(
+                                Icons.Default.PowerSettingsNew,
+                                contentDescription = "Disconnect",
+                                tint = Color(0xFFEF4444),
+                            )
+                        }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                vm.disconnectAndClose(context) {
+                                    activity?.finishAndRemoveTask()
+                                }
+                            },
+                        ) {
+                            Icon(
+                                Icons.Default.PowerSettingsNew,
+                                contentDescription = "Disconnect",
+                                tint = Color(0xFFEF4444),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "Disconnect",
+                                color = Color(0xFFEF4444),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 },
             )

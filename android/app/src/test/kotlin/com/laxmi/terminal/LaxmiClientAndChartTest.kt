@@ -3,6 +3,8 @@ package com.laxmi.terminal
 import com.laxmi.terminal.data.LaxmiApiClient
 import com.laxmi.terminal.model.BotEvent
 import com.laxmi.terminal.model.CandleBar
+import com.laxmi.terminal.model.EditableConfig
+import com.laxmi.terminal.model.LaxmiHealth
 import com.laxmi.terminal.model.TradeMarker
 import com.laxmi.terminal.ui.AppTab
 import com.laxmi.terminal.ui.chart.computeZoomViewport
@@ -101,12 +103,16 @@ class LaxmiClientAndChartTest {
             // Pause & Mode switch actions serialize exact JSON payloads
             server.enqueue(MockResponse().setBody("""{"ok":true,"message":"Bot paused."}"""))
             server.enqueue(MockResponse().setBody("""{"ok":true,"message":"Mode set to PAPER."}"""))
+            server.enqueue(MockResponse().setBody("""{"ok":true,"message":"S3 scan complete."}"""))
             assertTrue(client.setPaused(baseUrl, "tok-abc", true).getOrThrow().ok)
             assertTrue(client.setPaperMode(baseUrl, "tok-abc", true).getOrThrow().ok)
+            assertTrue(client.runS3Scan(baseUrl, "tok-abc").getOrThrow().ok)
             val pauseBody = server.takeRequest().body.readUtf8()
             val paperBody = server.takeRequest().body.readUtf8()
+            val scan3Body = server.takeRequest().body.readUtf8()
             assertTrue(pauseBody.contains(""""action":"pause""""))
             assertTrue(paperBody.contains(""""action":"paper"""") && paperBody.contains(""""enabled":true"""))
+            assertTrue(scan3Body.contains(""""action":"scan3""""))
         } finally {
             server.shutdown()
         }
@@ -115,12 +121,27 @@ class LaxmiClientAndChartTest {
     @Test
     fun appTabs_remainCompactForLargeFontScaling_andOrderHaltedEventDecodes() {
         assertEquals(listOf("Home", "Charts", "Config", "Alerts"), AppTab.entries.map { it.label })
-        val ev = LaxmiApiClient().json.decodeFromString<BotEvent>(
+        val json = LaxmiApiClient().json
+        val ev = json.decodeFromString<BotEvent>(
             """{"type":"order.halted","id":42,"reason":"Automated exit HALTED for S1:ABB"}""",
         )
         assertEquals("order.halted", ev.type)
         assertEquals(42L, ev.id)
         assertTrue(ev.reason!!.contains("HALTED"))
+
+        val health = json.decodeFromString<LaxmiHealth>(
+            """{"mode":"LIVE","positions":[{"id":"S3:APARINDS","strategy":"S3","symbol":"APARINDS","entry_date":"2026-12-28","entry_time":"15:05","btst":true,"profit_lock_floor_pct":3.0}]}""",
+        )
+        assertTrue(health.positions.single().btst)
+        assertEquals("2026-12-28", health.positions.single().entryDate)
+        assertEquals(3.0, health.positions.single().profitLockFloorPct!!, 0.01)
+
+        val cfg = json.decodeFromString<EditableConfig>(
+            """{"strategy_3_hedge_position":{"enabled":true,"lots":1,"hedge_itm_depth":1,"multi_order_gap_seconds":5.0,"rotation_enabled":true,"max_loss_pct":15.0,"profit_lock_enabled":true,"btst_enabled":true,"btst_auto_enabled":true,"btst_auto_entry_start_time":"14:55","btst_auto_entry_cutoff_time":"15:10","btst_next_day_exit_time":"09:40"}}""",
+        )
+        assertTrue(cfg.strategy3.btstAutoEnabled)
+        assertTrue(cfg.strategy3.profitLockEnabled)
+        assertEquals("09:40", cfg.strategy3.btstNextDayExitTime)
     }
 
     @Test

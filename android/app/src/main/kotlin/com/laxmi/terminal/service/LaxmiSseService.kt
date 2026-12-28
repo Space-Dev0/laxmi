@@ -27,9 +27,12 @@ class LaxmiSseService : Service() {
     private var sse: EventSource? = null
     private var reconnectJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var isStopping: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
+        isStopping = false
         prefs = SecurePrefs(applicationContext)
         NotificationHelper.ensureChannels(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -40,6 +43,12 @@ class LaxmiSseService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            stopAndClearNotification()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        isStopping = false
         val notif = NotificationHelper.buildServiceNotification(this, "Connecting to Laxmi backend…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -58,7 +67,7 @@ class LaxmiSseService : Service() {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             var backoffMs = 1_500L
-            while (isActive && prefs.sseMonitorEnabled) {
+            while (isActive && !isStopping && prefs.sseMonitorEnabled) {
                 val url = prefs.serverUrl
                 val token = prefs.apiToken
                 if (url.isBlank()) {
@@ -71,6 +80,7 @@ class LaxmiSseService : Service() {
                         handleBotEvent(ev)
                     }
                 }
+                if (isStopping || !prefs.sseMonitorEnabled) break
 
                 var disconnected = false
                 sse?.cancel()
@@ -79,6 +89,7 @@ class LaxmiSseService : Service() {
                     token = token,
                     symbols = listOf("NIFTY"),
                     onEvent = { dataJson, _ ->
+                        if (isStopping) return@openSseStream
                         try {
                             val ev = api.json.decodeFromString<BotEvent>(dataJson)
                             handleBotEvent(ev)
@@ -87,6 +98,10 @@ class LaxmiSseService : Service() {
                         }
                     },
                     onStateChange = { connected, err ->
+                        if (isStopping || !prefs.sseMonitorEnabled) {
+                            disconnected = true
+                            return@openSseStream
+                        }
                         val msg = if (connected) {
                             backoffMs = 1_500L
                             "Live SSE connected ($url)"
@@ -99,14 +114,18 @@ class LaxmiSseService : Service() {
                             NotificationHelper.FOREGROUND_NOTIFICATION_ID,
                             NotificationHelper.buildServiceNotification(this@LaxmiSseService, msg),
                         )
+                        if (isStopping) {
+                            nm.cancel(NotificationHelper.FOREGROUND_NOTIFICATION_ID)
+                        }
                     },
                 )
 
-                while (isActive && !disconnected && prefs.sseMonitorEnabled) {
+                while (isActive && !isStopping && !disconnected && prefs.sseMonitorEnabled) {
                     delay(2_000L)
                 }
                 sse?.cancel()
                 sse = null
+                if (isStopping || !prefs.sseMonitorEnabled) break
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
             }
@@ -138,19 +157,37 @@ class LaxmiSseService : Service() {
         NotificationHelper.notifyTrade(applicationContext, trade, eid)
     }
 
-    override fun onDestroy() {
+    private fun stopAndClearNotification() {
+        isStopping = true
         reconnectJob?.cancel()
+        reconnectJob = null
         sse?.cancel()
-        scope.cancel()
+        sse = null
+        api.closeConnections()
         if (wakeLock?.isHeld == true) {
-            wakeLock?.release()
+            runCatching { wakeLock?.release() }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { stopForeground(true) }
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        nm.cancel(NotificationHelper.FOREGROUND_NOTIFICATION_ID)
+    }
+
+    override fun onDestroy() {
+        stopAndClearNotification()
+        scope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_DISCONNECT = "com.laxmi.terminal.action.DISCONNECT"
+
         fun start(context: Context) {
             val intent = Intent(context, LaxmiSseService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -161,7 +198,13 @@ class LaxmiSseService : Service() {
         }
 
         fun stop(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            nm.cancel(NotificationHelper.FOREGROUND_NOTIFICATION_ID)
             context.stopService(Intent(context, LaxmiSseService::class.java))
+        }
+
+        fun disconnect(context: Context) {
+            stop(context)
         }
     }
 }

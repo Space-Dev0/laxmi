@@ -233,6 +233,15 @@ fun StrategyInputsScreen(
                     SwitchRow("S3 Hedge + Future Enabled", s3.enabled) {
                         draft = draft.copy(strategy3 = s3.copy(enabled = it))
                     }
+                    SwitchRow("S3 Profit Lock Enabled", s3.profitLockEnabled) {
+                        draft = draft.copy(strategy3 = s3.copy(profitLockEnabled = it))
+                    }
+                    SwitchRow("S3 BTST Carry Enabled", s3.btstEnabled) {
+                        draft = draft.copy(strategy3 = s3.copy(btstEnabled = it))
+                    }
+                    SwitchRow("S3 Auto BTST Scan", s3.btstAutoEnabled) {
+                        draft = draft.copy(strategy3 = s3.copy(btstAutoEnabled = it))
+                    }
                     FieldGrid(
                         isSingleCol = isLargeFont,
                         items = listOf(
@@ -249,6 +258,26 @@ fun StrategyInputsScreen(
                             { m ->
                                 NumField("Order Gap (s)", s3.multiOrderGapSeconds.toString(), m) { v ->
                                     v.toDoubleOrNull()?.let { draft = draft.copy(strategy3 = s3.copy(multiOrderGapSeconds = it)) }
+                                }
+                            },
+                            { m ->
+                                NumField("S3 Max Loss %", s3.maxLossPct.toString(), m) { v ->
+                                    v.toDoubleOrNull()?.let { draft = draft.copy(strategy3 = s3.copy(maxLossPct = it)) }
+                                }
+                            },
+                            { m ->
+                                TextField("BTST Start (IST)", s3.btstAutoEntryStartTime, m) { v ->
+                                    draft = draft.copy(strategy3 = s3.copy(btstAutoEntryStartTime = v))
+                                }
+                            },
+                            { m ->
+                                TextField("BTST Cutoff (IST)", s3.btstAutoEntryCutoffTime, m) { v ->
+                                    draft = draft.copy(strategy3 = s3.copy(btstAutoEntryCutoffTime = v))
+                                }
+                            },
+                            { m ->
+                                TextField("BTST Exit (T+1)", s3.btstNextDayExitTime, m) { v ->
+                                    draft = draft.copy(strategy3 = s3.copy(btstNextDayExitTime = v))
                                 }
                             },
                         ),
