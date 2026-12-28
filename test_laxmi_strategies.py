@@ -1676,6 +1676,15 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s3["btst"]["skip_within_dte_days"] == 2
     assert live_s3["btst"]["max_auto_entries_per_day"] == 1
     assert live_s3["btst"]["max_pct_change"] == 6.5
+    assert live_s3["btst"]["min_hedge_capital_per_trade"] == 20000.0
+    assert live_s3["btst"]["max_hedge_capital_per_trade"] == 50000.0
+    assert live_s3["btst"]["max_fut_to_hedge_leverage_ratio"] == 40.0
+    assert live_s3["btst"]["min_nifty_day_move_pct"] == 0.0
+    assert live_s3["btst"]["friday_min_nifty_move_pct"] == 0.0
+    assert live_s3["btst"]["carry_only_if_mtm_above_pct"] == -8.0
+    assert live_s3["btst"]["allow_0940_trail_extension_above_pct"] == 0.0
+    assert live_s3["btst"]["trail_extension_min_s1_free_budget"] == 150000.0
+    assert live_s3["btst"]["trail_extension_max_exit_time"] == "10:00"
     assert live_s1["min_entry_atr_pct"] == 0.25
     assert live_s1["max_total_capital_budget"] == 200000.0
     assert live_s1["max_lots_per_position"] == 3
@@ -3896,6 +3905,190 @@ def test_s3_auto_btst_mode_with_all_guard_measures(base_cfg, tmp_path, monkeypat
     prices["HAL27JANFUT"] = 3980.0  # -45 * 150 = -6,750 (~ -20% on 33,000 hedge cap < -5%)
     mgr.evaluate_once()
     assert "S3:HAL" not in mgr.positions
+
+
+def test_s3_all_5_recommendations_guards_and_trail_extension(base_cfg, tmp_path, monkeypatch):
+    """Verify all 5 S3 improvements: Rec#1 NIFTY day move, Rec#2 20k min ticket & -8% carry, Rec#3 25x leverage guard, Rec#4 09:40 trail ext, Rec#5 Friday 0.20% guard."""
+    exp_ok = "2027-01-28"
+    csv_p = tmp_path / "inst_s3_5rec.csv"
+    csv_p.write_text("\n".join([
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "990,990,NIFTY-EQ,NIFTY,, , ,0.05,1,EQ,NSE,NSE",
+        f"99901,99901,NIFTY27JANFUT,NIFTY,,{exp_ok},0,0.05,65,XX,NFO,NFO",
+        "14,14,HAL-EQ,HINDUSTAN AERO,, , ,0.05,1,EQ,NSE,NSE",
+        f"60002,60002,HAL27JANFUT,HAL,,{exp_ok},0,0.05,150,XX,NFO,NFO",
+        f"61002,61002,HAL27JAN4100PE,HAL,,{exp_ok},4100,0.05,150,PE,NFO,NFO",
+        "17,17,DABUR-EQ,DABUR,, , ,0.05,1,EQ,NSE,NSE",
+        f"64001,64001,DABUR27JANFUT,DABUR,,{exp_ok},0,0.05,1250,XX,NFO,NFO",
+        f"64002,64002,DABUR27JAN400PE,DABUR,,{exp_ok},400,0.05,1250,PE,NFO,NFO",
+        "18,18,MARUTI-EQ,MARUTI,, , ,0.05,1,EQ,NSE,NSE",
+        f"65001,65001,MARUTI27JANFUT,MARUTI,,{exp_ok},0,0.05,50,XX,NFO,NFO",
+        f"65002,65002,MARUTI27JAN12200PE,MARUTI,,{exp_ok},12200,0.05,50,PE,NFO,NFO",
+    ]), encoding="utf-8")
+
+    def _mk_df(dt_end: datetime, day_open: float, close_now: float, base: float = 4000.0, slope: float = 10.0):
+        rows = []
+        d_str = dt_end.strftime("%Y-%m-%d")
+        for i in range(40):
+            if i < 28:
+                c = base + (2.0 if i % 2 == 0 else -2.0)
+                h, l = c + 5.0, c - 5.0
+                dt_i = dt_end - timedelta(minutes=5 * (39 - i))
+                if dt_i.strftime("%Y-%m-%d") == d_str:
+                    # Keep prior dates distinct so today's open matches day_open cleanly
+                    dt_i = dt_i - timedelta(days=1)
+                o = c - 1.0
+            elif i == 28:
+                dt_i = datetime.combine(dt_end.date(), datetime.strptime("09:15", "%H:%M").time(), tzinfo=IST)
+                o = day_open
+                c = day_open + 2.0
+                h, l = max(o, c) + 4.0, min(o, c) - 4.0
+            else:
+                step = i - 28
+                dt_i = dt_end - timedelta(minutes=5 * (39 - i))
+                o = day_open + (step - 1) * slope
+                c = close_now if i >= 38 else (day_open + step * slope)
+                h, l = max(o, c) + 6.0, min(o, c) - 4.0
+            rows.append({"dt": dt_i, "open": o, "high": h, "low": l, "close": c, "volume": 1000.0})
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    cfg = {
+        **base_cfg,
+        "defaults": {
+            **base_cfg["defaults"],
+            "total_capital_limit": 200000.0,
+            "square_off_time": "15:15",
+            "max_hold_minutes": 60,
+            "scanner": {"call_links": ["https://chartink.com/screener/btst-ce"], "put_links": ["https://chartink.com/screener/btst-pe"]},
+        },
+        "strategy_1_auto_call": {**base_cfg["strategy_1_auto_call"], "enabled": False},
+        "strategy_3_hedge_position": {
+            "enabled": True,
+            "entry_mode": "AUTO_BTST",
+            "lots": 1,
+            "hedge_itm_depth": 1,
+            "long_hedge_option_type": "PE",
+            "short_hedge_option_type": "CE",
+            "keep_original_hedge_on_rotation": True,
+            "rotation_enabled": True,
+            "max_loss_pct": 15.0,
+            "max_total_capital_budget": 100000.0,
+            "profit_lock": {"enabled": True, "breakeven_trigger_pct": 20.0, "breakeven_floor_pct": 3.0, "peak_trail_trigger_pct": 25.0, "peak_trail_keep_frac": 0.55},
+            "btst": {
+                "enabled": True,
+                "next_day_exit_time": "09:40",
+                "max_overnight_days": 1,
+                "disable_max_hold_rule": True,
+                "auto_enabled": True,
+                "auto_entry_start_time": "14:55",
+                "auto_entry_cutoff_time": "15:10",
+                "max_open_positions": 1,
+                "max_auto_entries_per_day": 1,
+                "look_top_n": 5,
+                "sort_by_pct_change": True,
+                "nifty_regime_filter_enabled": True,
+                "nifty_regime_symbol": "NIFTY",
+                "nifty_fast_ema_period": 5,
+                "nifty_slow_ema_period": 20,
+                "nifty_bearish_buffer_pct": 0.05,
+                "require_stock_ema_alignment": True,
+                "require_rising_adx": True,
+                "min_entry_adx": 15.0,
+                "max_entry_adx": 45.0,
+                "min_entry_atr_pct": 0.15,
+                "max_entry_atr_pct": 1.50,
+                "min_pct_change": 0.5,
+                "max_pct_change": 6.5,
+                "skip_within_dte_days": 2,
+                "min_hedge_capital_per_trade": 20000.0,
+                "max_hedge_capital_per_trade": 50000.0,
+                "max_fut_to_hedge_leverage_ratio": 25.0,
+                "min_nifty_day_move_pct": 0.10,
+                "friday_min_nifty_move_pct": 0.20,
+                "carry_only_if_mtm_above_pct": -8.0,
+                "allow_0940_trail_extension_above_pct": 35.0,
+                "trail_extension_min_s1_free_budget": 150000.0,
+                "trail_extension_max_exit_time": "10:00",
+            },
+        },
+    }
+
+    prices = {
+        "NIFTY-EQ": 25000.0, "NIFTY27JANFUT": 25050.0,
+        "DABUR-EQ": 395.0, "DABUR27JANFUT": 395.0, "DABUR27JAN400PE": 9.0,         # 9*1250 = Rs.11,250 (< 20k min ticket)
+        "MARUTI-EQ": 12000.0, "MARUTI27JANFUT": 12000.0, "MARUTI27JAN12200PE": 420.0, # Fut 600k / Hedge 21k = 28.6x (> 25x lev)
+        "HAL-EQ": 4000.0, "HAL27JANFUT": 4000.0, "HAL27JAN4100PE": 220.0,            # Hedge 33k (20k-50k), Fut 600k / 33k = 18.2x
+    }
+    mc = FakeMConnect(prices)
+    orig_ohlc = mc.get_ohlc
+    mc.get_ohlc = lambda keys: MockResp({
+        "status": "success",
+        "data": {k: {**v, "depth": {"bid": [{"price": v["last_price"]}], "ask": [{"price": v["last_price"]}]}} for k, v in orig_ohlc(keys).json()["data"].items()},
+    })
+    mc.get_ltp = mc.get_ohlc
+
+    # Start on Friday 2026-12-18 15:00
+    sim_now = [datetime(2026, 12, 18, 15, 0, tzinfo=IST)]
+    mgr = LaxmiStrategyManager(
+        mc, cfg, instrument_csv=str(csv_p), state_file=str(tmp_path / "s3_5rec.json"),
+        now_fn=lambda: sim_now[0], time_fn=lambda: sim_now[0].timestamp(),
+    )
+
+    import laxmi_strategy_engine as eng
+    nf_move = {"open": 25000.0, "close": 25035.0}  # +0.14% on Friday (< 0.20% Friday theta guard!)
+    monkeypatch.setattr(
+        eng, "fetch_5m_candles",
+        lambda m, e, t: _mk_df(sim_now[0], nf_move["open"], nf_move["close"], base=24900.0, slope=5.0)
+        if int(t) == 99901 else _mk_df(sim_now[0], 3960.0, 4050.0, base=3940.0, slope=9.0),
+    )
+    monkeypatch.setattr(
+        mgr.chartink, "fetch_screener_candidates",
+        lambda url: [{"nsecode": "DABUR", "per_chg": 2.1}, {"nsecode": "MARUTI", "per_chg": 2.0}, {"nsecode": "HAL", "per_chg": 1.8}],
+    )
+
+    # Rec #5 Friday guard: +0.14% blocked (< 0.20%)
+    ok_fri, msg_fri = mgr.run_strategy_3_scan(force=False)
+    assert not ok_fri and "Friday theta guard" in msg_fri
+
+    # Move to Monday 2026-12-21 15:00: +0.05% blocked by Rec #1 (min_nifty_day_move_pct=0.10%)
+    sim_now[0] = datetime(2026, 12, 21, 15, 0, tzinfo=IST)
+    nf_move["close"] = 25012.5  # +0.05%
+    ok_flat, msg_flat = mgr.run_strategy_3_scan(force=False)
+    assert not ok_flat and "+0.10%" in msg_flat
+
+    # Raise NIFTY move to +0.25% -> passes Rec #1!
+    # DABUR rejected by Rec #2 (Rs.11,250 < Rs.20,000), MARUTI rejected by Rec #3 (28.6x > 25x), HAL passes all!
+    nf_move["close"] = 25062.5  # +0.25%
+    ok_go, msg_go = mgr.run_strategy_3_scan(force=False)
+    assert ok_go is True, msg_go
+    assert "S3:HAL" in mgr.positions
+
+    # Rec #2 EOD carry: -6.8% stays open overnight (> -8.0% floor!)
+    sim_now[0] = datetime(2026, 12, 21, 15, 15, tzinfo=IST)
+    prices["HAL27JANFUT"] = 3985.0  # -15 * 150 = -2,250 (-6.8% on Rs.33,000)
+    mgr.evaluate_once()
+    assert "S3:HAL" in mgr.positions
+
+    # Rec #4 Next day 09:40 -> Mega-winner (+45% MTM, floor locked +24.75%) EXTENDS past 09:40 when S1 budget free >= 1.5L!
+    sim_now[0] = datetime(2026, 12, 22, 9, 35, tzinfo=IST)
+    prices["HAL27JANFUT"] = 4100.0  # +100 * 150 = +15,000 (+45.45% on Rs.33,000)
+    mgr.evaluate_once()
+    assert mgr.positions["S3:HAL"]["profit_lock_floor_pct"] == pytest.approx(25.0, abs=0.2)
+
+    sim_now[0] = datetime(2026, 12, 22, 9, 42, tzinfo=IST)
+    mgr.evaluate_once()
+    assert "S3:HAL" in mgr.positions  # Extended past 09:40 cleanly!
+
+    # Hard ceiling 10:00 closes extended mega-winner cleanly to release margin!
+    sim_now[0] = datetime(2026, 12, 22, 10, 0, tzinfo=IST)
+    mgr.evaluate_once()
+    assert "S3:HAL" not in mgr.positions
+
 
 
 

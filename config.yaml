@@ -345,10 +345,17 @@ strategy_3_hedge_position:
     max_pct_change: 6.5                 # Capture strong continuation movers while avoiding >6.5% extreme spikes
     skip_within_dte_days: 2             # Skip/roll contracts within <= 2 DTE of expiry
     auto_roll_near_expiry_next_month: true
-    max_hedge_capital_per_trade: 65000.0 # Cap per-trade option hedge cost
+    min_hedge_capital_per_trade: 20000.0 # Skip thin < Rs. 20k small-cap option traps (e.g. Rs. 11k DABUR)
+    max_hedge_capital_per_trade: 50000.0 # Cap per-trade option hedge cost (Rs. 50,000)
+    max_fut_to_hedge_leverage_ratio: 40.0 # Anti-gap guard: allow normal ITM-1 (25-35x), block > 40x lottos
+    min_nifty_day_move_pct: 0.0         # Rely on 5m EMA(5/20) reversal without blocking KFINTECH-style turnarounds
+    friday_min_nifty_move_pct: 0.0      # Optional Friday theta day-move floor (0.0 = use EMA5/20)
     avoid_duplicate_s1_s2_symbol: true  # Skip symbols already active in S1 or S2
     max_day_loss_to_enter_pct: 10.0     # Block new overnight auto risk if net day loss <= -10%
-    carry_only_if_mtm_above_pct: -5.0   # At 15:15 EOD, close weak losers below -5% instead of carrying
+    carry_only_if_mtm_above_pct: -8.0   # Carry down to -8% with Rs. 20k+ ticket (keeps setups like APARINDS)
+    allow_0940_trail_extension_above_pct: 0.0  # 0.0 = strict 09:40 T+1 exit so 100% margin is free for S1
+    trail_extension_min_s1_free_budget: 150000.0
+    trail_extension_max_exit_time: "10:00"
 
 # ==============================================================================
 # STRATEGY 4: MULTI-INDEX 30m BASE BREAKOUT 3-4 LOT TRAILING (12:15 PM - 3:15 PM)

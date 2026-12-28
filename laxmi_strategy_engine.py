@@ -1591,6 +1591,59 @@ class LaxmiStrategyManager:
             return False
         return self._s3_overnight_days(pos, today_str) >= 1
 
+    def _s3_btst_exit_reason_if_due(
+        self,
+        pos: dict,
+        today_str: str,
+        hm: str,
+        net_pct: float | None = None,
+    ) -> str | None:
+        if not self._is_s3_btst_exit_due(pos, today_str):
+            return None
+        btst_cfg = self._s3_btst_cfg()
+        base_exit_hm = str(btst_cfg.get("next_day_exit_time") or "09:40").strip()
+        if not base_exit_hm or hm < base_exit_hm:
+            return None
+
+        ext_above = float(btst_cfg.get("allow_0940_trail_extension_above_pct") or 0.0)
+        ext_max_hm = str(btst_cfg.get("trail_extension_max_exit_time") or "10:00").strip()
+        if ext_above > 0 and ext_max_hm and hm < ext_max_hm and net_pct is not None:
+            if float(net_pct) >= ext_above and pos.get("profit_lock_floor_pct") is not None:
+                min_s1_free = float(btst_cfg.get("trail_extension_min_s1_free_budget") or 0.0)
+                s1_free = self._available_budget_for_strategy(self.s1_cfg, "S1")
+                if s1_free is None or s1_free >= min_s1_free:
+                    if not pos.get("_btst_ext_logged"):
+                        pos["_btst_ext_logged"] = True
+                        log.info(
+                            f"[S3 BTST {base_exit_hm} EXTENDED] {pos['id']} at {net_pct:+.2f}% (>= +{ext_above:.0f}%), "
+                            f"S1 free Rs.{s1_free if s1_free is not None else 0:,.0f}; trailing up to {ext_max_hm}."
+                        )
+                    return None
+        if pos.get("_btst_ext_logged") and ext_max_hm and hm >= ext_max_hm:
+            return f"S3_BTST_EXT_EXIT_{ext_max_hm}"
+        return f"S3_BTST_EXIT_{base_exit_hm}"
+
+    def _get_index_intraday_change_pct(self, index_sym: str, today_str: str) -> float | None:
+        """Compute index intraday % change from today_str's first 5m candle open."""
+        fut = self.catalog.get_current_month_future(str(index_sym or "NIFTY").strip().upper())
+        if not fut:
+            return None
+        df = self._fetch_5m_candles("NFO", int(fut["instrument_token"]))
+        if df is None or df.empty or "dt" not in df.columns:
+            return None
+        try:
+            dt_dates = df["dt"].dt.strftime("%Y-%m-%d")
+        except Exception:
+            dt_dates = df["dt"].astype(str).str.slice(0, 10)
+        today_rows = df[dt_dates == today_str]
+        if today_rows.empty:
+            return None
+        day_open = float(today_rows.iloc[0]["open"])
+        cur_px = float(today_rows.iloc[-1]["close"])
+        if day_open <= 0:
+            return None
+        return ((cur_px - day_open) / day_open) * 100.0
+
     def _resolve_s3_contracts(
         self,
         sym: str,
@@ -1753,11 +1806,24 @@ class LaxmiStrategyManager:
 
         est_hedge_px = extract_execution_price(hq, "BUY", self.order_price_type, float(hedge_contract["tick_size"]))
         est_hedge_cap = est_hedge_px * int(hedge_contract["lot_size"]) * lots_val
+        min_hedge_cap = float(btst_cfg.get("min_hedge_capital_per_trade") or 0.0)
+        if min_hedge_cap > 0 and est_hedge_cap < min_hedge_cap:
+            return False, None, None, f"{sym_up}: hedge cost Rs.{est_hedge_cap:,.0f} < min Rs.{min_hedge_cap:,.0f}"
         max_hedge_cap = float(btst_cfg.get("max_hedge_capital_per_trade") or 0.0)
         if max_hedge_cap > 0 and est_hedge_cap > max_hedge_cap:
             return False, None, None, f"{sym_up}: hedge cost Rs.{est_hedge_cap:,.0f} > cap Rs.{max_hedge_cap:,.0f}"
         if rem_budget is not None and est_hedge_cap > rem_budget:
             return False, None, None, f"{sym_up}: hedge cost Rs.{est_hedge_cap:,.0f} > free budget Rs.{rem_budget:,.0f}"
+
+        max_lev = float(btst_cfg.get("max_fut_to_hedge_leverage_ratio") or 0.0)
+        if max_lev > 0 and est_hedge_cap > 0:
+            fut_px = extract_execution_price(
+                fq, "BUY" if direction == "LONG" else "SELL", self.order_price_type, float(fut["tick_size"])
+            )
+            fut_notional = fut_px * int(fut["lot_size"]) * lots_val
+            lev_ratio = fut_notional / est_hedge_cap
+            if lev_ratio > max_lev:
+                return False, None, None, f"{sym_up}: fut/hedge leverage {lev_ratio:.1f}x > max {max_lev:.1f}x (gap risk)"
 
         return True, fut, hedge_contract, "OK"
 
@@ -1812,10 +1878,11 @@ class LaxmiStrategyManager:
         if rem_budget is not None and rem_budget <= 0:
             return False, f"S3 Auto-BTST blocked: no free capital budget (Rs.{rem_budget:,.0f})."
 
-        # Determine BTST direction via NIFTY regime
+        # Determine BTST direction via NIFTY regime + Rec #1/#5 Intraday Move & Friday Theta Gate
         if bool(btst_cfg.get("nifty_regime_filter_enabled", True)):
+            nf_sym = str(btst_cfg.get("nifty_regime_symbol", "NIFTY"))
             reg_opt, regime_msg = self._get_index_ema_regime(
-                index_sym=str(btst_cfg.get("nifty_regime_symbol", "NIFTY")),
+                index_sym=nf_sym,
                 fast_p=int(btst_cfg.get("nifty_fast_ema_period", 5)),
                 slow_p=int(btst_cfg.get("nifty_slow_ema_period", 20)),
                 bear_buf=float(btst_cfg.get("nifty_bearish_buffer_pct", 0.05) or 0.0),
@@ -1827,6 +1894,19 @@ class LaxmiStrategyManager:
                 return False, f"S3 Auto-BTST skipped: bearish NIFTY ({regime_msg}) and allow_short_btst=false."
             direction = "LONG" if reg_opt == "CE" else "SHORT"
             scan_opt = reg_opt
+
+            min_nf_move = float(btst_cfg.get("min_nifty_day_move_pct") or 0.0)
+            fri_nf_move = float(btst_cfg.get("friday_min_nifty_move_pct") or 0.0)
+            req_nf_move = max(min_nf_move, fri_nf_move) if (now.weekday() == 4 and fri_nf_move > 0) else min_nf_move
+            if req_nf_move > 0:
+                nf_day_pct = self._get_index_intraday_change_pct(nf_sym, today_str)
+                if nf_day_pct is not None:
+                    if (direction == "LONG" and nf_day_pct < req_nf_move) or (direction == "SHORT" and nf_day_pct > -req_nf_move):
+                        fri_tag = " [Friday theta guard]" if now.weekday() == 4 else ""
+                        return False, (
+                            f"S3 Auto-BTST skipped{fri_tag}: {nf_sym} day move {nf_day_pct:+.2f}% "
+                            f"below {'+' if direction == 'LONG' else '-'}{req_nf_move:.2f}% requirement."
+                        )
         else:
             direction = "LONG"
             scan_opt = "CE"
@@ -2172,17 +2252,20 @@ class LaxmiStrategyManager:
 
         today_str = now.strftime("%Y-%m-%d")
 
-        # Next-day BTST square-off for carried Strategy 3 positions (default 09:40 -> frees margin before S1 at 09:45)
+        # Next-day BTST square-off for carried Strategy 3 positions (default 09:40; extends +35%+ winners to max 10:00 if S1 budget free)
         btst_exit_hm = str(self._s3_btst_cfg().get("next_day_exit_time") or "09:40").strip()
         if btst_exit_hm and hm >= btst_exit_hm:
             with self.lock:
-                s3_btst_due = [
-                    k for k, p in self.positions.items()
-                    if self._is_s3_btst_exit_due(p, today_str)
-                ]
-            for pid in s3_btst_due:
-                log.info(f"[S3 BTST {btst_exit_hm}] Squaring off carried {pid} so margin is free for S1.")
-                self.exit_position(pid, reason=f"S3_BTST_EXIT_{btst_exit_hm}", manual=False)
+                s3_btst_due = []
+                for k, p in self.positions.items():
+                    unr_p, cap_p = mtms.get(k) or (0.0, float(p.get("capital_deployed") or 1.0))
+                    net_pct_p = ((float(p.get("realized_pnl", 0.0)) + unr_p) / cap_p) * 100.0 if cap_p > 0 else 0.0
+                    rsn_due = self._s3_btst_exit_reason_if_due(p, today_str, hm, net_pct=net_pct_p)
+                    if rsn_due:
+                        s3_btst_due.append((k, rsn_due))
+            for pid, rsn_due in s3_btst_due:
+                log.info(f"[S3 BTST {rsn_due}] Squaring off carried {pid} so margin is free for S1.")
+                self.exit_position(pid, reason=rsn_due, manual=False)
 
         # Hard EOD square-off at 15:15 (carries eligible S3 BTST positions overnight)
         if hm >= self.eod_time and not self.eod_done_today:
