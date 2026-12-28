@@ -35,9 +35,12 @@ chartink_auth:
 # - Square-Off Time          : 3:15 PM
 # - Scan Link Refresh        : 120 sec
 # - Option Pick              : ITM-1 / ATM / OTM-1
-# - All Exit & Shutdown      : 15% Capital Loss / Day (no count-based daily loss limit)
-# - Daily Loss Cap           : 15% Capital Loss/Day shutdown (`max_losses_per_day: 0`)
+# - All Exit & Shutdown      : 20% Capital Loss / Day (no count-based daily loss limit)
+# - Daily Loss Cap           : 20% Capital Loss/Day shutdown (`max_losses_per_day: 0`)
 # - Max Hold Position        : 60 min below 0% MTM profit (exit if MTM < 0% at 60 min)
+# - Paper Trading Policy     : Universal On/Off switch (`defaults.paper_trading`, `--paper`/`--live`,
+#                              console `paper on|off|toggle [save]`, mobile/UI toggle)
+#                              governs S1-S4, hedges, rotations & manual orders with isolated state files.
 # - Max ASK & BID Difference : 2.0%
 # - Max LTP Age              : 100 seconds
 # - Order Series             : Buy Call/Put then Buy/Sell Future
@@ -235,8 +238,8 @@ strategy_1_auto_call:
   lot_scale_nifty_atr_pct: 0.14
   lot_scale_min_nifty_adx: 20.0         # Downgrade to 2 lots when NIFTY 5m ADX(14) < 20 (choppy market)
   hedge_enabled: true
-  hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Activate OTM-1 mirror hedge on 12.5% loss of ANY side (CE or PE)
-  hedge_trigger_drop_pct: 12.5
+  hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Activate OTM-1 mirror hedge on 11.5% loss of ANY side (CE or PE)
+  hedge_trigger_drop_pct: 11.5
   hedge_option_type: "MIRROR"           # OTM-1 PE for CE positions, OTM-1 CE for PE positions
   hedge_otm_depth: 1                    # OTM-1 mirror hedge
   hedge_lots: 1
@@ -304,12 +307,12 @@ strategy_3_hedge_position:
 # ==============================================================================
 # STRATEGY 4: MULTI-INDEX 30m BASE BREAKOUT 3-4 LOT TRAILING (12:15 PM - 3:15 PM)
 # ==============================================================================
-# - Schedule           : 12:15 PM - 12:55 PM entries -> 3:15 PM EOD square-off (cuts losing 13:xx chop)
+# - Schedule           : 12:15 PM - 12:45 PM entries -> 3:15 PM EOD square-off (avoids 13:xx chop)
 # - Universe & Slots   : BANKNIFTY only -> max 1 index/day (Skip 0DTE)
 # - Position Size      : Max 3-4 Lots ATM CE/PE per index (`lots: 4`, auto-fits remaining free capital of Rs. 2,00,000 pool)
 # - Base + Entry Rules : Prev 30m bar range <= 0.25% (tight coiling base), then:
-#     * ATM Call (CE)  : 5m close > prev 30m (H + C) / 2  | SL: -25% hard SL (30m SL disabled)
-#     * ATM Put (PE)   : 5m close < prev 30m (L + O) / 2  | SL: -25% hard SL (30m SL disabled)
+#     * ATM Call (CE)  : 5m close > prev 30m (H + C) / 2  | SL: -15% hard SL (30m SL disabled)
+#     * ATM Put (PE)   : 5m close < prev 30m (L + O) / 2  | SL: -15% hard SL (30m SL disabled)
 # - Exit & Trailing    :
 #     * Multi-Lot Trail: L1 +20% (Runner SL 1.10x), L2 +40% (Runner SL 1.20x), L3 +60% (closes remaining)
 #     * Profit Lock    : +12% -> SL 1.02x BE; +15%+ -> lock 55% of peak gain%
@@ -322,7 +325,7 @@ strategy_4_afternoon_ratio:
     - "BANKNIFTY"
   regime_symbol: "NIFTY"
   entry_start_time: "12:15"
-  entry_cutoff_time: "12:55"            # Avoid losing 13:xx late-afternoon entries (-Rs.53k saved in 15S)
+  entry_cutoff_time: "12:45"            # Avoid losing 13:xx late-afternoon entries
   exit_time: "15:15"
   strike_mode: "ATM"
   lots: 4                               # Target max 4 lots per index (auto-fits 4 -> 3 -> 2 -> 1 to available capital)
@@ -335,13 +338,13 @@ strategy_4_afternoon_ratio:
   max_base_range_pct: 0.25              # Tight prev 30m bar (High-Low)/Close <= 0.25% confirms coiling base
   min_bars_in_30m: 4
   skip_0dte: true                       # Skip 0DTE index expiries (lifts WR & cuts spike SL)
-  max_loss_pct: 25.0                    # Per-position -25% hard stop-loss
+  max_loss_pct: 15.0                    # Per-position -15% hard stop-loss
   multi_lot_trailing_enabled: true      # Uses defaults.multi_lot_trailing (20%/1.10x, 40%/1.20x, 60%)
   profit_target_pct: 60.0
   bypass_ema_after_l1: true             # Bypass post-30m EMA(5) cross exit once L1 (+20%) fills
   ema_immediate_if_underwater: true     # Allow EMA(C,5) cross exit immediately when S4 option is red (<0%)
   exit_after_30m_ema_mode: "H14_OR_L14" # Cross of 5m EMA(C,5) vs EMA(H,14) or EMA(L,14) when stage == 0
-  sl_mode: "NONE"                       # 30m Low/High SL disabled; uses -25% hard SL, EMA cross & trailing SL
+  sl_mode: "NONE"                       # 30m Low/High SL disabled; uses -15% hard SL, EMA cross & trailing SL
   apply_max_hold_rule: true             # Exit if MTM < 0% at 60 min of entry
 
 # ==============================================================================

@@ -178,6 +178,12 @@ class LaxmiStrategyManager:
             for w in self.s1_reentry_watch.values():
                 if w.get("fut_token"):
                     tokens.add(int(w["fut_token"]))
+            # Keep NIFTY/BANKNIFTY futures subscribed so WebSocket stays active & warms regime/S4 ticks
+            if self.catalog is not None:
+                for idx_sym in ("NIFTY", "BANKNIFTY"):
+                    fut = self.catalog.get_current_month_future(idx_sym)
+                    if fut and fut.get("instrument_token"):
+                        tokens.add(int(fut["instrument_token"]))
         return sorted(tokens)
 
     def _subscribe_tokens(self, tokens: list[int]) -> None:
@@ -410,13 +416,43 @@ class LaxmiStrategyManager:
         self._push_sse_payload("health.updated", {"paused": self.paused}, persist=False)
         return True, msg
 
-    def set_paper_trading(self, enabled: bool) -> tuple[bool, str]:
-        """Switch cleanly between PAPER and LIVE with isolated state files and zero cross-contamination."""
+    def _persist_paper_trading_config(self, config_path: str, enabled: bool) -> bool:
+        """Update `defaults.paper_trading` in YAML while preserving comments and formatting."""
+        import re
+
+        try:
+            if not config_path or not os.path.exists(config_path):
+                return False
+            with open(config_path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            val = "true" if enabled else "false"
+            updated, count = re.subn(
+                r"^(\s*paper_trading:\s*)(?:true|false)(.*)$",
+                rf"\g<1>{val}\g<2>",
+                raw,
+                count=1,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+            if count == 0:
+                return False
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return True
+        except Exception as e:
+            log.warning(f"Failed persisting paper_trading to {config_path}: {e}")
+            return False
+
+    def set_paper_trading(self, enabled: bool, *, persist_path: str | None = None) -> tuple[bool, str]:
+        """Switch cleanly between PAPER and LIVE with isolated state files and offline stub guard."""
         target = bool(enabled)
         with self.lock:
+            if not target and getattr(self.mconnect, "is_offline_stub", False):
+                return False, "Cannot switch to LIVE mode on OfflineMConnect stub without broker login."
             if target == self.paper_trading:
+                saved = self._persist_paper_trading_config(persist_path, target) if persist_path else False
                 mode_lbl = "PAPER" if target else "LIVE"
-                return True, f"Mode already set to {mode_lbl}."
+                suffix = f" (saved to {persist_path})" if saved else ""
+                return True, f"Mode already set to {mode_lbl}{suffix}."
             self._save_state()
             self.paper_trading = target
             self.defaults["paper_trading"] = target
@@ -443,10 +479,13 @@ class LaxmiStrategyManager:
             self._auto_exit_failures.clear()
             self._auto_hedge_failures.clear()
             self._load_state()
+            self._subscribe_active_tokens()
+            saved = self._persist_paper_trading_config(persist_path, target) if persist_path else False
         mode_lbl = "PAPER" if target else "LIVE"
-        log.info(f"[MODE] Switched to {mode_lbl} (state={self.state_file}, open={len(self.positions)}).")
+        suffix = f" (saved to {persist_path})" if saved else ""
+        log.info(f"[MODE] Switched to {mode_lbl} (state={self.state_file}, open={len(self.positions)}){suffix}.")
         self._push_sse_payload("health.updated", {"mode": mode_lbl}, persist=False)
-        return True, f"Mode set to {mode_lbl}."
+        return True, f"Mode set to {mode_lbl}{suffix}."
 
     def _is_auto_retry_blocked(self, store: dict[str, dict], pos_id: str) -> tuple[bool, str]:
         with self.lock:

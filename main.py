@@ -197,9 +197,9 @@ def apply_cli_overrides(config: dict, argv: list[str]) -> list[str]:
     startup_cmds: list[str] = []
     selected: set[str] = set()
 
-    if "--live" in argv:
+    if "--live" in argv or "--paper=off" in argv or "--paper=false" in argv:
         config.setdefault("defaults", {})["paper_trading"] = False
-    elif "--paper" in argv:
+    elif "--paper" in argv or "--paper=on" in argv or "--paper=true" in argv:
         config.setdefault("defaults", {})["paper_trading"] = True
 
     if "--ui" in argv:
@@ -256,7 +256,7 @@ def print_help():
     print("  exit [SCRIP / ALL]      - Square off SCRIP or ALL open positions")
     print("  drop [SCRIP / ALL]      - Clear local tracking state without broker order")
     print("  pause / resume          - Pause or resume automated entries/rotations")
-    print("  paper on / paper off    - Switch between Paper Simulation and LIVE Orders")
+    print("  paper [on|off|toggle] [save] - Universal Paper/Live switch across S1-S4 ('save' updates config.yaml)")
     print("  Batch multiple at once  - Separate commands with ';' (e.g. 'long abb; buy call hal; scan')")
     print("  quit                    - Stop monitor and exit bot")
     print("=" * 78 + "\n")
@@ -323,12 +323,24 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
         _, msg = mgr.set_paused(False)
         print(f">> [RESUMED] {msg}")
     elif cmd == "paper":
-        arg = parts[1].lower() if len(parts) > 1 else ""
-        if arg == "on":
-            mgr.set_paper_trading(True)
-        elif arg == "off":
-            mgr.set_paper_trading(False)
-        print(f">> [MODE] {'PAPER TRADING' if mgr.paper_trading else 'LIVE TRADING'}")
+        toks = [t.lower() for t in parts[1:]]
+        persist_path = "config.yaml" if ("save" in toks or "--save" in toks) else None
+        mode_toks = [t for t in toks if t not in ("save", "--save")]
+        if not mode_toks or mode_toks[0] in ("status", "show"):
+            print(f">> [MODE] {'PAPER TRADING' if mgr.paper_trading else 'LIVE TRADING'} (Universal S1-S4)")
+            return True
+        arg = mode_toks[0]
+        if arg in ("on", "true", "1", "yes"):
+            target = True
+        elif arg in ("off", "false", "0", "no", "live"):
+            target = False
+        elif arg == "toggle":
+            target = not mgr.paper_trading
+        else:
+            print(">> Usage: paper [on|off|toggle|status] [save]")
+            return True
+        ok, msg = mgr.set_paper_trading(target, persist_path=persist_path)
+        print(f">> [{'MODE' if ok else 'ERROR'}] {msg}")
     elif cmd in ("long", "short"):
         if len(parts) < 2:
             print(f">> Usage: {cmd} <SCRIP> [lots]")

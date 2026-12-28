@@ -1649,7 +1649,7 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s1["pe_max_open_positions"] == 2
     assert live_s1["ce_fresh_entry_cutoff_time"] == "11:00"
     assert live_s1["exit_tighten_after_minutes"] == 60
-    assert live_s1["hedge_trigger_drop_pct"] == 12.5
+    assert live_s1["hedge_trigger_drop_pct"] == 11.5
     assert live_s1["hedge_option_type"] == "MIRROR"
     assert live_s1["apply_max_hold_rule"] is True
     assert live_cfg["strategy_2_manual_option"]["apply_max_hold_rule"] is True
@@ -1663,7 +1663,7 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     live_s4 = live_cfg["strategy_4_afternoon_ratio"]
     assert live_s4["underlyings"] == ["BANKNIFTY"]
     assert not live_s4.get("exclusive_groups")
-    assert live_s4["entry_cutoff_time"] == "12:55"
+    assert live_s4["entry_cutoff_time"] == "12:45"
     assert live_s4["lots"] == 4
     assert live_s4["max_lots_per_position"] == 4
     assert live_s4["max_total_capital_budget"] == 200000.0
@@ -1673,7 +1673,7 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s4["max_total_entries_per_day"] == 2
     assert live_s4["max_base_range_pct"] == 0.25
     assert live_s4["skip_0dte"] is True
-    assert live_s4["max_loss_pct"] == 25.0
+    assert live_s4["max_loss_pct"] == 15.0
     assert live_s4["sl_mode"] == "NONE"
     assert live_s4["apply_max_hold_rule"] is True
     assert live_s4["ema_immediate_if_underwater"] is True
@@ -3341,6 +3341,75 @@ def test_strategy_toggle_persists_local_yaml_and_bridge_quote_uses_bid_ask(sampl
     assert q is not None
     assert q["bid"] == 7401.5
     assert q["ask"] == 7402.5
+
+
+def test_websocket_keepalive_ping_and_index_heartbeat_tokens(base_cfg, sample_csv, tmp_path):
+    from types import SimpleNamespace
+    import copy
+    from tradingapi_a.mticker import MTickerClientProtocol
+    from laxmi_opencharts_bridge import OfflineMConnect
+    import laxmi_strategy_engine as eng
+
+    # 1. MTickerClientProtocol._loop_ping transmits sendPing() when STATE_OPEN and stops when closed
+    pings = []
+    scheduled = []
+
+    class _DummyReactor:
+        def callLater(self, delay, fn):
+            scheduled.append((delay, fn))
+            return "TIMER"
+
+    proto = MTickerClientProtocol.__new__(MTickerClientProtocol)
+    proto.state = MTickerClientProtocol.STATE_OPEN
+    proto.factory = SimpleNamespace(debug=False, reactor=_DummyReactor())
+    proto.sendPing = lambda payload=b"": pings.append(payload)
+    proto._loop_ping()
+    assert len(pings) == 1
+    assert scheduled and scheduled[0][0] == MTickerClientProtocol.PING_INTERVAL
+
+    proto.state = MTickerClientProtocol.STATE_CLOSED
+    proto._loop_ping()
+    assert len(pings) == 1
+
+    # 2. Manager keeps NIFTY & BANKNIFTY futures subscribed even with 0 open positions
+    exp = (datetime.now(tz=IST).date() + timedelta(days=15)).strftime("%Y-%m-%d")
+    csv_p = tmp_path / "inst_idx.csv"
+    csv_p.write_text(
+        "\n".join([
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+            f"58875,58875,NIFTY26DECFUT,NIFTY,,{exp},0,0.1,65,XX,NFO,NFO",
+            f"58872,58872,BANKNIFTY26DECFUT,BANKNIFTY,,{exp},0,0.2,30,XX,NFO,NFO",
+        ]),
+        encoding="utf-8",
+    )
+    mgr = eng.LaxmiStrategyManager(
+        FakeMConnect(prices={}),
+        copy.deepcopy(base_cfg),
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "ws_state.json"),
+    )
+    assert mgr.get_active_tokens() == [58872, 58875]
+
+    # 3. CLI paper flags & OfflineMConnect stub guard
+    c_cli = copy.deepcopy(base_cfg)
+    main.apply_cli_overrides(c_cli, ["--paper=on"])
+    assert c_cli["defaults"]["paper_trading"] is True
+    main.apply_cli_overrides(c_cli, ["--paper=off"])
+    assert c_cli["defaults"]["paper_trading"] is False
+
+    stub_cfg = copy.deepcopy(base_cfg)
+    stub_cfg["defaults"]["paper_trading"] = True
+    stub = OfflineMConnect(stub_cfg)
+    mgr_stub = eng.LaxmiStrategyManager(
+        stub,
+        stub_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "stub_state.json"),
+    )
+    ok_stub, msg_stub = mgr_stub.set_paper_trading(False)
+    assert ok_stub is False and "OfflineMConnect" in msg_stub
+    assert mgr_stub.paper_trading is True
+
 
 
 

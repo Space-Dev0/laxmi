@@ -18,8 +18,8 @@ default_log = logging.getLogger("mticker.log")
 default_log.addHandler(logging.FileHandler("mticker.log", mode='a'))
 
 class MTickerClientProtocol(WebSocketClientProtocol):
-    PING_INTERVAL = 2.5
-    KEEPALIVE_INTERVAL = 5
+    PING_INTERVAL = 15
+    KEEPALIVE_INTERVAL = 15
 
     _next_ping = None
     _next_pong_check = None
@@ -89,7 +89,10 @@ class MTickerClientProtocol(WebSocketClientProtocol):
     """
 
     def _loop_ping(self):  # noqa
-        """Start a ping loop where it sends ping message every X seconds."""
+        """Start a ping loop where it sends RFC6455 ping heartbeat every PING_INTERVAL seconds."""
+        if getattr(self, "state", self.STATE_OPEN) != self.STATE_OPEN:
+            return
+
         if self.factory.debug:
             if self._last_ping_time:
                 default_log.debug("last ping was {} seconds back.".format(time.time() - self._last_ping_time))
@@ -114,6 +117,9 @@ class MTickerClientProtocol(WebSocketClientProtocol):
 
         Checks last pong message time and disconnects the existing connection to make sure it doesn't become a ghost connection.
         """
+        if getattr(self, "state", self.STATE_OPEN) != self.STATE_OPEN:
+            return
+
         if self._last_pong_time:
             # No pong message since long time, so init reconnect
             last_pong_diff = time.time() - self._last_pong_time
@@ -379,10 +385,20 @@ class MTicker(object):
         if self.factory:
             self.factory.stopTrying()
 
+    def _send_ws_bytes(self, payload_bytes: bytes) -> None:
+        """Send payload safely on the Twisted reactor thread when invoked from worker threads."""
+        if not self.ws:
+            return
+        rthread = getattr(self, "_reactor_thread", None)
+        if reactor.running and rthread is not None and threading.current_thread() is not rthread:
+            reactor.callFromThread(self.ws.sendMessage, payload_bytes)
+        else:
+            self.ws.sendMessage(payload_bytes)
+
     def send_login_after_connect(self):
         try:
             #Send Login:AccessToken to socket to maintain connection
-            self.ws.sendMessage(six.b(f"LOGIN:{self.access_token}"))
+            self._send_ws_bytes(six.b(f"LOGIN:{self.access_token}"))
             return True
         except Exception as e:
             self._close(reason="Error while subscribe: {}".format(str(e)))
@@ -395,7 +411,7 @@ class MTicker(object):
         - `instrument_tokens` is list of instrument instrument_tokens to subscribe
         """
         try:
-            self.ws.sendMessage(
+            self._send_ws_bytes(
                 six.b(json.dumps({"a": self._message_subscribe, "v": instrument_tokens}))
             )
 
@@ -414,7 +430,7 @@ class MTicker(object):
         - `instrument_tokens` is list of instrument_tokens to unsubscribe.
         """
         try:
-            self.ws.sendMessage(
+            self._send_ws_bytes(
                 six.b(json.dumps({"a": self._message_unsubscribe, "v": instrument_tokens}))
             )
             for token in instrument_tokens:
@@ -438,7 +454,7 @@ class MTicker(object):
         - `instrument_tokens` is list of instrument tokens on which the mode should be applied
         """
         try:
-            self.ws.sendMessage(
+            self._send_ws_bytes(
                 six.b(json.dumps({"a": self._message_setmode, "v": [mode, instrument_tokens]}))
             )
 
@@ -473,8 +489,9 @@ class MTicker(object):
 
     def _on_connect(self, ws, response):
         self.ws = ws
+        self._reactor_thread = threading.current_thread()
         if self.on_connect:
-            print("WebSocket connected")
+            default_log.info("WebSocket connected")
             self.on_connect(self, response)
 
     def _on_close(self, ws, code, reason):
