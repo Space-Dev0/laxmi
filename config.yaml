@@ -309,7 +309,7 @@ strategy_3_hedge_position:
   rotation_mode: "LONG_SHORT_REVERSAL"  # Flip Future Long <-> Short on 5m EMA crossover
   apply_max_hold_rule: true             # Exit non-BTST positions if MTM < 0% at 60 min of entry
   max_loss_pct: 15.0                    # Per-trade hard capital stop loss (-15% on hedge basis)
-  max_total_capital_budget: 100000.0    # Cap S3 BTST margin allocation to Rs. 1.00 L
+  max_total_capital_budget: 200000.0    # Option-1: Allow S3 to churn remaining free capital of Rs. 2.00 L pool
   profit_lock:
     enabled: true                       # Profit-lock booking on combined S3 MTM % (hedge + future + rotations)
     breakeven_trigger_pct: 20.0         # At +20% peak MTM -> lock SL floor at +3.0% (avoids morning noise shakeout)
@@ -325,9 +325,10 @@ strategy_3_hedge_position:
     auto_enabled: true                  # Run automatic late-day Chartink BTST scan
     auto_entry_start_time: "14:55"      # Wait until afternoon momentum settles
     auto_entry_cutoff_time: "15:10"     # 5-min safety buffer before 15:15 EOD
-    max_open_positions: 1               # Max concurrent S3 positions
-    max_auto_entries_per_day: 1         # Strict max 1 auto BTST entry per session
-    look_top_n: 5                       # Scan Top-5 %Change-sorted F&O candidates
+    max_open_positions: 2               # Option-1: Hold up to 2 concurrent S3 BTST positions
+    max_auto_entries_per_day: 3         # Option-1: Up to 3 entries/day (2 concurrent + 1 profit churn slot)
+    look_top_n: 8                       # Scan Top-8 %Change-sorted F&O candidates to fill 2 slots cleanly
+    halt_on_intraday_sl: true           # Option-1 Safety: Halt further S3 entries for today if any S3 hits SL
     sort_by_pct_change: true
     nifty_regime_filter_enabled: true   # Align BTST side with NIFTY 5m EMA(5) vs EMA(20)
     nifty_regime_symbol: "NIFTY"

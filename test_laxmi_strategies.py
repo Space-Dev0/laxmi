@@ -1658,7 +1658,7 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s3["apply_max_hold_rule"] is True
     assert live_s3["rotation_enabled"] is True
     assert live_s3["max_loss_pct"] == 15.0
-    assert live_s3["max_total_capital_budget"] == 100000.0
+    assert live_s3["max_total_capital_budget"] == 200000.0
     assert live_s3["profit_lock"] == {
         "enabled": True,
         "breakeven_trigger_pct": 20.0,
@@ -1673,8 +1673,11 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s3["btst"]["auto_enabled"] is True
     assert live_s3["btst"]["auto_entry_start_time"] == "14:55"
     assert live_s3["btst"]["auto_entry_cutoff_time"] == "15:10"
+    assert live_s3["btst"]["max_open_positions"] == 2
+    assert live_s3["btst"]["max_auto_entries_per_day"] == 3
+    assert live_s3["btst"]["look_top_n"] == 8
+    assert live_s3["btst"]["halt_on_intraday_sl"] is True
     assert live_s3["btst"]["skip_within_dte_days"] == 2
-    assert live_s3["btst"]["max_auto_entries_per_day"] == 1
     assert live_s3["btst"]["max_pct_change"] == 6.5
     assert live_s3["btst"]["min_hedge_capital_per_trade"] == 20000.0
     assert live_s3["btst"]["max_hedge_capital_per_trade"] == 50000.0
@@ -4088,6 +4091,105 @@ def test_s3_all_5_recommendations_guards_and_trail_extension(base_cfg, tmp_path,
     sim_now[0] = datetime(2026, 12, 22, 10, 0, tzinfo=IST)
     mgr.evaluate_once()
     assert "S3:HAL" not in mgr.positions
+
+
+def test_s3_option1_multi_slot_and_halt_on_intraday_sl(base_cfg, tmp_path, monkeypatch):
+    """Verify Option 1: fills 2 concurrent S3 BTST slots from free capital budget, and halt_on_intraday_sl blocks further entries after MAX_LOSS exit."""
+    exp_ok = "2027-01-28"
+    csv_p = tmp_path / "inst_s3_opt1.csv"
+    csv_p.write_text("\n".join([
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "990,990,NIFTY-EQ,NIFTY,, , ,0.05,1,EQ,NSE,NSE",
+        f"99901,99901,NIFTY27JANFUT,NIFTY,,{exp_ok},0,0.05,65,XX,NFO,NFO",
+        "14,14,HAL-EQ,HINDUSTAN AERO,, , ,0.05,1,EQ,NSE,NSE",
+        f"60002,60002,HAL27JANFUT,HAL,,{exp_ok},0,0.05,150,XX,NFO,NFO",
+        f"61002,61002,HAL27JAN4100PE,HAL,,{exp_ok},4100,0.05,150,PE,NFO,NFO",
+        "13,13,ABB-EQ,ABB INDIA,, , ,0.05,1,EQ,NSE,NSE",
+        f"58879,58879,ABB27JANFUT,ABB,,{exp_ok},0,0.05,125,XX,NFO,NFO",
+        f"70152,70152,ABB27JAN7600PE,ABB,,{exp_ok},7600,0.05,125,PE,NFO,NFO",
+        "19,19,BEL-EQ,BEL,, , ,0.05,1,EQ,NSE,NSE",
+        f"66001,66001,BEL27JANFUT,BEL,,{exp_ok},0,0.05,1000,XX,NFO,NFO",
+        f"66002,66002,BEL27JAN320PE,BEL,,{exp_ok},320,0.05,1000,PE,NFO,NFO",
+    ]), encoding="utf-8")
+
+    def _mk_trend(dt_end: datetime, base: float = 4000.0):
+        rows = []
+        for i in range(40):
+            c = base + (2.0 if i % 2 == 0 else -2.0) if i < 28 else base + (i - 27) * 10.0
+            rows.append({"dt": dt_end - timedelta(minutes=5 * (39 - i)), "open": c - 1.0, "high": c + 6.0, "low": c - 4.0, "close": c, "volume": 1000.0})
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    cfg = {
+        **base_cfg,
+        "defaults": {**base_cfg["defaults"], "total_capital_limit": 200000.0, "square_off_time": "15:15", "scanner": {"call_links": ["https://chartink.com/screener/btst-ce"]}},
+        "strategy_1_auto_call": {**base_cfg["strategy_1_auto_call"], "enabled": False},
+        "strategy_3_hedge_position": {
+            "enabled": True, "entry_mode": "AUTO_BTST", "lots": 1, "hedge_itm_depth": 1,
+            "long_hedge_option_type": "PE", "short_hedge_option_type": "CE",
+            "keep_original_hedge_on_rotation": True, "rotation_enabled": True,
+            "max_loss_pct": 15.0, "max_total_capital_budget": 200000.0,
+            "profit_lock": {"enabled": True, "breakeven_trigger_pct": 20.0, "breakeven_floor_pct": 3.0, "peak_trail_trigger_pct": 25.0, "peak_trail_keep_frac": 0.55},
+            "btst": {
+                "enabled": True, "next_day_exit_time": "09:40", "max_overnight_days": 1, "disable_max_hold_rule": True,
+                "auto_enabled": True, "auto_entry_start_time": "14:55", "auto_entry_cutoff_time": "15:10",
+                "max_open_positions": 2, "max_auto_entries_per_day": 3, "look_top_n": 8, "halt_on_intraday_sl": True,
+                "sort_by_pct_change": True, "nifty_regime_filter_enabled": True, "nifty_regime_symbol": "NIFTY",
+                "nifty_fast_ema_period": 5, "nifty_slow_ema_period": 20, "nifty_bearish_buffer_pct": 0.05,
+                "require_stock_ema_alignment": True, "require_rising_adx": True,
+                "min_entry_adx": 15.0, "max_entry_adx": 45.0, "min_entry_atr_pct": 0.15, "max_entry_atr_pct": 1.50,
+                "min_pct_change": 0.5, "max_pct_change": 6.5, "skip_within_dte_days": 2,
+                "min_hedge_capital_per_trade": 20000.0, "max_hedge_capital_per_trade": 50000.0,
+                "max_fut_to_hedge_leverage_ratio": 40.0, "carry_only_if_mtm_above_pct": -8.0,
+            },
+        },
+    }
+    prices = {
+        "NIFTY-EQ": 25000.0, "NIFTY27JANFUT": 25050.0,
+        "HAL-EQ": 4000.0, "HAL27JANFUT": 4000.0, "HAL27JAN4100PE": 200.0,  # 30,000 cap
+        "ABB-EQ": 7400.0, "ABB27JANFUT": 7400.0, "ABB27JAN7600PE": 320.0,  # 40,000 cap
+        "BEL-EQ": 300.0,  "BEL27JANFUT": 300.0,  "BEL27JAN320PE": 25.0,    # 25,000 cap
+    }
+    mc = FakeMConnect(prices)
+    orig_ohlc = mc.get_ohlc
+    mc.get_ohlc = lambda keys: MockResp({
+        "status": "success",
+        "data": {k: {**v, "depth": {"bid": [{"price": v["last_price"]}], "ask": [{"price": v["last_price"]}]}} for k, v in orig_ohlc(keys).json()["data"].items()},
+    })
+    mc.get_ltp = mc.get_ohlc
+
+    sim_now = [datetime(2026, 12, 28, 14, 55, tzinfo=IST)]
+    mgr = LaxmiStrategyManager(
+        mc, cfg, instrument_csv=str(csv_p), state_file=str(tmp_path / "s3_opt1.json"),
+        now_fn=lambda: sim_now[0], time_fn=lambda: sim_now[0].timestamp(),
+    )
+    import laxmi_strategy_engine as eng
+    monkeypatch.setattr(eng, "fetch_5m_candles", lambda m, e, t: _mk_trend(sim_now[0], base=25000.0 if int(t) == 99901 else 4000.0))
+    monkeypatch.setattr(
+        mgr.chartink, "fetch_screener_candidates",
+        lambda url: [{"nsecode": "HAL", "per_chg": 2.4}, {"nsecode": "ABB", "per_chg": 1.9}, {"nsecode": "BEL", "per_chg": 1.5}],
+    )
+
+    # Single scan fills BOTH open S3 slots (HAL + ABB) up to max_open_positions=2!
+    ok1, msg1 = mgr.run_strategy_3_scan(force=False)
+    assert ok1 is True, msg1
+    assert set(mgr.positions.keys()) == {"S3:HAL", "S3:ABB"}
+    assert mgr.s3_auto_entries_today == 2
+
+    # Simulate HAL hitting -15% MAX_LOSS intraday -> triggers s3_sl_hit_today and blocks 3rd slot BEL!
+    sim_now[0] = datetime(2026, 12, 28, 15, 0, tzinfo=IST)
+    prices["HAL27JANFUT"] = 3960.0  # -40 * 150 = -6,000 (-20% on Rs.30,000 -> MAX_LOSS_15PCT)
+    mgr.evaluate_once()
+    assert "S3:HAL" not in mgr.positions
+    assert mgr.s3_sl_hit_today is True
+    assert "S3:BEL" not in mgr.positions
+    ok2, msg2 = mgr.run_strategy_3_scan(force=False)
+    assert not ok2 and "halted" in msg2.lower()
+
 
 
 

@@ -118,6 +118,7 @@ class LaxmiStrategyManager:
         self.s1_last_scan_time: str | None = None
         self.s3_entered_today: set[str] = set()
         self.s3_auto_entries_today: int = 0
+        self.s3_sl_hit_today: bool = False
         self.s3_nifty_regime: dict = {}
         self.s4_entered_today: set[str] = set()
         self.s4_entries_count: dict[str, int] = {}
@@ -221,6 +222,7 @@ class LaxmiStrategyManager:
                 "s1_reentry_watch": self.s1_reentry_watch,
                 "s3_entered_today": sorted(self.s3_entered_today),
                 "s3_auto_entries_today": int(self.s3_auto_entries_today),
+                "s3_sl_hit_today": bool(self.s3_sl_hit_today),
                 "s4_entered_today": sorted(self.s4_entered_today),
                 "s4_entries_count": self.s4_entries_count,
                 "s4_used_buckets": self.s4_used_buckets,
@@ -259,6 +261,7 @@ class LaxmiStrategyManager:
                 self.s1_reentry_watch = data.get("s1_reentry_watch", {})
                 self.s3_entered_today = set(data.get("s3_entered_today", []))
                 self.s3_auto_entries_today = int(data.get("s3_auto_entries_today", 0))
+                self.s3_sl_hit_today = bool(data.get("s3_sl_hit_today", False))
                 self.s4_entered_today = set(data.get("s4_entered_today", []))
                 self.s4_entries_count = {str(k): int(v) for k, v in (data.get("s4_entries_count") or {}).items()}
                 self.s4_used_buckets = {str(k): list(v) for k, v in (data.get("s4_used_buckets") or {}).items()}
@@ -1856,7 +1859,10 @@ class LaxmiStrategyManager:
 
         max_open = max(1, int(btst_cfg.get("max_open_positions", 1)))
         max_auto_day = max(1, int(btst_cfg.get("max_auto_entries_per_day", 1)))
+        halt_on_sl = bool(btst_cfg.get("halt_on_intraday_sl", False))
         with self.lock:
+            if halt_on_sl and self.s3_sl_hit_today:
+                return False, "Strategy 3 Auto-BTST halted for today after stop-loss hit."
             s3_open = [p for p in self.positions.values() if p.get("strategy") == "S3"]
             if len(s3_open) >= max_open:
                 return False, f"Strategy 3 already at max open positions ({len(s3_open)}/{max_open})."
@@ -1929,12 +1935,24 @@ class LaxmiStrategyManager:
             return False, f"S3 Auto-BTST ({direction}): no Chartink candidates ({regime_msg})."
 
         lots_val = int(btst_cfg.get("lots") or self.s3_cfg.get("lots") or self.defaults.get("quantity_with_hedge_lots", 1))
+        entered = []
         notes = []
         for item in collected[:look_top_n]:
+            with self.lock:
+                s3_open_cnt = sum(1 for p in self.positions.values() if p.get("strategy") == "S3")
+                if s3_open_cnt >= max_open or self.s3_auto_entries_today >= max_auto_day:
+                    break
+                if halt_on_sl and self.s3_sl_hit_today:
+                    break
+            cur_rem = self._available_budget_for_strategy(self.s3_cfg, "S3")
+            if cur_rem is not None and cur_rem <= 0:
+                notes.append(f"free budget exhausted (Rs.{cur_rem:,.0f})")
+                break
+
             sym = item["nsecode"]
             pct_chg = parse_pct_change(item)
             ok_pre, fut, hedge_contract, why = self._preflight_s3_auto_candidate(
-                sym, direction, pct_chg, btst_cfg, today_str, lots_val, rem_budget
+                sym, direction, pct_chg, btst_cfg, today_str, lots_val, cur_rem
             )
             if not ok_pre:
                 notes.append(why)
@@ -1951,9 +1969,12 @@ class LaxmiStrategyManager:
             )
             if ok_ent:
                 log.info(f"[S3 AUTO-BTST] Entered {ent_msg} ({regime_msg})")
-                return True, f"Strategy 3 Auto-BTST ({regime_msg}): {ent_msg}"
-            notes.append(f"{sym}: {ent_msg}")
+                entered.append(sym)
+            else:
+                notes.append(f"{sym}: {ent_msg}")
 
+        if entered:
+            return True, f"Strategy 3 Auto-BTST ({direction} | {regime_msg}) entered: {', '.join(entered)}"
         return False, f"S3 Auto-BTST ({direction}): no candidate passed guards ({'; '.join(notes[:4])})."
 
     def enter_hedge_position(
@@ -2130,6 +2151,8 @@ class LaxmiStrategyManager:
             with self.lock:
                 prior_realized = float(pos.get("realized_pnl", 0.0)) if pos.get("strategy") in ("S1", "S4") else 0.0
                 if not failed_legs:
+                    if pos.get("strategy") == "S3" and "MAX_LOSS" in str(reason).upper():
+                        self.s3_sl_hit_today = True
                     self.positions.pop(pos_id, None)
                     self._record_closed_trade_pnl(
                         total_closed_pnl,
@@ -2194,6 +2217,7 @@ class LaxmiStrategyManager:
             self.s1_reentry_watch.clear()
             self.s3_entered_today.clear()
             self.s3_auto_entries_today = 0
+            self.s3_sl_hit_today = False
             self.last_candle_ts.clear()
             self.last_scan_ts = 0.0
             self._auto_exit_failures.clear()
