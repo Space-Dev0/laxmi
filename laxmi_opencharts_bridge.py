@@ -809,6 +809,8 @@ class LaxmiOpenChartsBridge:
         action = str(body.get("action") or "").lower().strip()
         if action == "scan":
             return self.mgr.run_strategy_1_scan(force=True)
+        if action == "scan3":
+            return self.mgr.run_strategy_3_scan(force=True)
         if action == "pause":
             return self.mgr.set_paused(True)
         if action == "resume":

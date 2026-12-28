@@ -278,18 +278,22 @@ strategy_2_manual_option:
   apply_max_hold_rule: true             # Exit if MTM < 0% at 60 min of entry
 
 # ==============================================================================
-# STRATEGY 3: HEDGE POSITION (MANUAL LONG / SHORT + FUTURE ROTATION)
+# STRATEGY 3: HEDGE POSITION (AUTO/MANUAL BTST + ROTATION + PROFIT LOCK)
 # ==============================================================================
-# - Manual Command     : Long <SCRIP> / Short <SCRIP>
+# - Entry Mode         : AUTO_BTST (14:55-15:10 Chartink + NIFTY/Stock EMA + ADX/ATR guards)
+#                        plus manual Long <SCRIP> [lots] [btst|intra] / Short <SCRIP> [lots] [btst|intra]
 # - Order Series       : Buy 1st Leg Option Hedge -> Wait 5s -> Trade 2nd Leg Future
-#     * Long <SCRIP>   : Buy ITM-1 Put (PE), then BUY Current Month Future
-#     * Short <SCRIP>  : Buy ITM-1 Call (CE), then SELL Current Month Future
+#     * Long <SCRIP>   : Buy ITM-1 Put (PE), then BUY Future
+#     * Short <SCRIP>  : Buy ITM-1 Call (CE), then SELL Future
 # - Rotation           : Keep original ITM-1 hedge open; rotate ONLY 2nd leg
 #                        (Future Long <-> Short) on 5m EMA crossover
+# - Profit Lock Style  : Ratchet combined S3 MTM % (+20% -> +3% floor; +25%+ -> trail 55% of peak)
+# - BTST Carry & Exit  : Hold past 15:15 EOD overnight; square off at 09:40 next day
+#                        so full margin is freed before Strategy-1 enters at 09:45
 # ==============================================================================
 strategy_3_hedge_position:
   enabled: true
-  entry_mode: "MANUAL"                  # Commands: long <SCRIP>, short <SCRIP>
+  entry_mode: "AUTO_BTST"               # AUTO_BTST (14:55-15:10 auto scan + manual long/short commands)
   lots: 1                               # Defaults to defaults.quantity_with_hedge_lots (1 Lot)
   order_series:
     - "BUY_OPTION_HEDGE"
@@ -303,7 +307,48 @@ strategy_3_hedge_position:
   rotation_enabled: true
   rotation_leg: "FUTURE_ONLY"           # Rotate only the 2nd leg (Future)
   rotation_mode: "LONG_SHORT_REVERSAL"  # Flip Future Long <-> Short on 5m EMA crossover
-  apply_max_hold_rule: true             # Exit if MTM < 0% at 60 min of entry
+  apply_max_hold_rule: true             # Exit non-BTST positions if MTM < 0% at 60 min of entry
+  max_loss_pct: 15.0                    # Per-trade hard capital stop loss (-15% on hedge basis)
+  max_total_capital_budget: 100000.0    # Cap S3 BTST margin allocation to Rs. 1.00 L
+  profit_lock:
+    enabled: true                       # Profit-lock booking on combined S3 MTM % (hedge + future + rotations)
+    breakeven_trigger_pct: 20.0         # At +20% peak MTM -> lock SL floor at +3.0% (avoids morning noise shakeout)
+    breakeven_floor_pct: 3.0
+    peak_trail_trigger_pct: 25.0        # At +25%+ peak MTM -> trail at 55% of peak MTM %
+    peak_trail_keep_frac: 0.55
+  btst:
+    enabled: true                       # Carry S3 past 15:15 EOD and square off next day at 09:40
+    next_day_exit_time: "09:40"         # Auto-exit before S1 starts at 09:45 so margin is free for S1
+    max_overnight_days: 1               # Carry max 1 overnight session (T -> T+1 09:40)
+    disable_max_hold_rule: true         # Bypass 60-min hold timer on carried BTST positions
+    # Option-3 Auto-BTST Scanner & Safety Guards
+    auto_enabled: true                  # Run automatic late-day Chartink BTST scan
+    auto_entry_start_time: "14:55"      # Wait until afternoon momentum settles
+    auto_entry_cutoff_time: "15:10"     # 5-min safety buffer before 15:15 EOD
+    max_open_positions: 1               # Max concurrent S3 positions
+    max_auto_entries_per_day: 1         # Strict max 1 auto BTST entry per session
+    look_top_n: 5                       # Scan Top-5 %Change-sorted F&O candidates
+    sort_by_pct_change: true
+    nifty_regime_filter_enabled: true   # Align BTST side with NIFTY 5m EMA(5) vs EMA(20)
+    nifty_regime_symbol: "NIFTY"
+    nifty_fast_ema_period: 5
+    nifty_slow_ema_period: 20
+    nifty_bearish_buffer_pct: 0.05
+    allow_short_btst: true              # Allow SHORT BTST (ITM-1 CE + Sell Fut) when NIFTY bearish
+    require_stock_ema_alignment: true   # Stock 5m EMA(5) vs EMA(20) must confirm LONG/SHORT
+    require_rising_adx: true            # Require ADX(14) rising slope > 0
+    min_entry_adx: 18.0                 # Avoid sideways chop below ADX 18
+    max_entry_adx: 42.0                 # Avoid parabolic overextension >= ADX 42
+    min_entry_atr_pct: 0.20             # Require sufficient ATR% for T+1 follow-through
+    max_entry_atr_pct: 1.50             # Skip excessive overnight volatility > 1.50%
+    min_pct_change: 0.5                 # Skip flat movers (< 0.5%)
+    max_pct_change: 6.5                 # Capture strong continuation movers while avoiding >6.5% extreme spikes
+    skip_within_dte_days: 2             # Skip/roll contracts within <= 2 DTE of expiry
+    auto_roll_near_expiry_next_month: true
+    max_hedge_capital_per_trade: 65000.0 # Cap per-trade option hedge cost
+    avoid_duplicate_s1_s2_symbol: true  # Skip symbols already active in S1 or S2
+    max_day_loss_to_enter_pct: 10.0     # Block new overnight auto risk if net day loss <= -10%
+    carry_only_if_mtm_above_pct: -5.0   # At 15:15 EOD, close weak losers below -5% instead of carrying
 
 # ==============================================================================
 # STRATEGY 4: MULTI-INDEX 30m BASE BREAKOUT 3-4 LOT TRAILING (12:15 PM - 3:15 PM)

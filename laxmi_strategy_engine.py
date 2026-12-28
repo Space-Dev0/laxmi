@@ -116,6 +116,9 @@ class LaxmiStrategyManager:
         self.s1_nifty_regime: dict = {}
         self.s1_last_scan_candidates: list[str] = []
         self.s1_last_scan_time: str | None = None
+        self.s3_entered_today: set[str] = set()
+        self.s3_auto_entries_today: int = 0
+        self.s3_nifty_regime: dict = {}
         self.s4_entered_today: set[str] = set()
         self.s4_entries_count: dict[str, int] = {}
         self.s4_used_buckets: dict[str, list[str]] = {}
@@ -150,6 +153,7 @@ class LaxmiStrategyManager:
         self._quote_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="LaxmiQuotes")
         self._scan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LaxmiS1Scan")
         self._s1_scan_lock = threading.Lock()
+        self._s3_scan_lock = threading.Lock()
         self._scan_in_flight: bool = False
         self._auto_exit_failures: dict[str, dict] = {}
         self._auto_hedge_failures: dict[str, dict] = {}
@@ -215,6 +219,8 @@ class LaxmiStrategyManager:
                 "peak_capital_deployed": round(self.peak_capital_deployed, 2),
                 "s1_entered_today": sorted(self.s1_entered_today),
                 "s1_reentry_watch": self.s1_reentry_watch,
+                "s3_entered_today": sorted(self.s3_entered_today),
+                "s3_auto_entries_today": int(self.s3_auto_entries_today),
                 "s4_entered_today": sorted(self.s4_entered_today),
                 "s4_entries_count": self.s4_entries_count,
                 "s4_used_buckets": self.s4_used_buckets,
@@ -251,6 +257,8 @@ class LaxmiStrategyManager:
                 self.peak_capital_deployed = float(data.get("peak_capital_deployed", 0.0))
                 self.s1_entered_today = set(data.get("s1_entered_today", []))
                 self.s1_reentry_watch = data.get("s1_reentry_watch", {})
+                self.s3_entered_today = set(data.get("s3_entered_today", []))
+                self.s3_auto_entries_today = int(data.get("s3_auto_entries_today", 0))
                 self.s4_entered_today = set(data.get("s4_entered_today", []))
                 self.s4_entries_count = {str(k): int(v) for k, v in (data.get("s4_entries_count") or {}).items()}
                 self.s4_used_buckets = {str(k): list(v) for k, v in (data.get("s4_used_buckets") or {}).items()}
@@ -261,6 +269,24 @@ class LaxmiStrategyManager:
                 self._event_seq = int(data.get("event_seq", len(self.events_log)))
                 if self.positions:
                     log.info(f"Restored {len(self.positions)} {expected_mode} position(s) from {self.state_file}.")
+            elif saved_mode == expected_mode:
+                saved_date = str(data.get("date") or "")
+                carried = {}
+                for pid, pos in (data.get("positions") or {}).items():
+                    if isinstance(pos, dict) and pos.get("strategy") == "S3" and bool(pos.get("btst", False)):
+                        pos_copy = dict(pos)
+                        pos_copy.setdefault("entry_date", saved_date)
+                        carried[pid] = pos_copy
+                if carried:
+                    self.positions = carried
+                    self.peak_capital_deployed = sum(float(p.get("capital_deployed") or 0.0) for p in carried.values())
+                    self.trade_markers_log = list(data.get("trade_markers_log", []))[:500]
+                    self.events_log = list(data.get("events_log", []))[:500]
+                    self._event_seq = int(data.get("event_seq", len(self.events_log)))
+                    log.info(
+                        f"Restored {len(carried)} carried S3 BTST {expected_mode} position(s) "
+                        f"from {saved_date} via {self.state_file}."
+                    )
         except Exception as e:
             log.warning(f"Failed loading state: {e}")
 
@@ -1277,6 +1303,41 @@ class LaxmiStrategyManager:
         with self._s1_scan_lock:
             return self._run_strategy_1_scan_locked(force=force)
 
+    def _fetch_sorted_scan_candidates(
+        self,
+        links: list[str],
+        opt_type: str,
+        excluded: set[str],
+        sort_by_pct: bool,
+    ) -> list[dict]:
+        """Fetch Chartink screener links, filter excluded symbols, deduplicate, and optionally sort by %Change."""
+        is_pe = str(opt_type).upper() == "PE"
+        best_by_sym: dict[str, dict] = {}
+        ordered_syms: list[str] = []
+        for url in links:
+            res = self.chartink.fetch_screener_candidates(url)
+            for item in res or []:
+                if not isinstance(item, dict):
+                    continue
+                sym = str(item.get("nsecode", "")).strip().upper()
+                if not sym or sym in excluded:
+                    continue
+                row = dict(item, nsecode=sym)
+                if sym not in best_by_sym:
+                    best_by_sym[sym] = row
+                    ordered_syms.append(sym)
+                elif sort_by_pct:
+                    new_pct = parse_pct_change(row)
+                    old_pct = parse_pct_change(best_by_sym[sym])
+                    if new_pct is not None and (
+                        old_pct is None or (new_pct < old_pct if is_pe else new_pct > old_pct)
+                    ):
+                        best_by_sym[sym] = row
+        collected_items = [best_by_sym[s] for s in ordered_syms]
+        if sort_by_pct:
+            collected_items = sort_candidates_by_pct_change(collected_items, opt_type=opt_type)
+        return collected_items
+
     def _run_strategy_1_scan_locked(self, force: bool = False) -> tuple[bool, str]:
         if not self.s1_cfg.get("enabled", True):
             return False, "Strategy 1 is disabled in config."
@@ -1347,32 +1408,7 @@ class LaxmiStrategyManager:
                 notes.append(f"{opt_type}: no scan links")
                 continue
 
-            is_pe = opt_type == "PE"
-            best_by_sym: dict[str, dict] = {}
-            ordered_syms: list[str] = []
-            for url in links:
-                res = self.chartink.fetch_screener_candidates(url)
-                for item in res or []:
-                    if not isinstance(item, dict):
-                        continue
-                    sym = str(item.get("nsecode", "")).strip().upper()
-                    if not sym or sym in excluded:
-                        continue
-                    row = dict(item, nsecode=sym)
-                    if sym not in best_by_sym:
-                        best_by_sym[sym] = row
-                        ordered_syms.append(sym)
-                    elif sort_by_pct:
-                        new_pct = parse_pct_change(row)
-                        old_pct = parse_pct_change(best_by_sym[sym])
-                        if new_pct is not None and (
-                            old_pct is None or (new_pct < old_pct if is_pe else new_pct > old_pct)
-                        ):
-                            best_by_sym[sym] = row
-
-            collected_items = [best_by_sym[s] for s in ordered_syms]
-            if sort_by_pct:
-                collected_items = sort_candidates_by_pct_change(collected_items, opt_type=opt_type)
+            collected_items = self._fetch_sorted_scan_candidates(links, opt_type, excluded, sort_by_pct)
             candidates = [it["nsecode"] for it in collected_items]
             for s in candidates[:max(look_top_n, 10)]:
                 if s not in all_scan_candidates:
@@ -1503,7 +1539,353 @@ class LaxmiStrategyManager:
     # Strategy 3: Hedge Position (Manual Long/Short + Future Rotation)
     # ------------------------------------------------------------------
 
-    def enter_hedge_position(self, symbol: str, direction: str, lots: int | None = None) -> tuple[bool, str]:
+    def _s3_btst_cfg(self) -> dict:
+        raw = self.s3_cfg.get("btst")
+        return raw if isinstance(raw, dict) else {}
+
+    def _s3_auto_enabled(self) -> bool:
+        btst_cfg = self._s3_btst_cfg()
+        if not bool(self.s3_cfg.get("enabled", True)) or not bool(btst_cfg.get("enabled", False)):
+            return False
+        mode = str(self.s3_cfg.get("entry_mode", "MANUAL")).strip().upper()
+        return bool(btst_cfg.get("auto_enabled", False)) or mode in ("AUTO", "AUTO_BTST", "HYBRID")
+
+    def _s3_profit_lock_cfg(self) -> dict:
+        raw = self.s3_cfg.get("profit_lock")
+        return raw if isinstance(raw, dict) else {}
+
+    def _contract_dte_days(self, expiry_str: str | None, today_str: str) -> int | None:
+        exp = str(expiry_str or "").strip()
+        if not exp:
+            return None
+        try:
+            return (datetime.strptime(exp, "%Y-%m-%d").date() - datetime.strptime(today_str, "%Y-%m-%d").date()).days
+        except Exception:
+            return None
+
+    def _s3_overnight_days(self, pos: dict, today_str: str) -> int:
+        entry_date_str = str(pos.get("entry_date") or "").strip()
+        if not entry_date_str:
+            return 0
+        try:
+            d_entry = datetime.strptime(entry_date_str, "%Y-%m-%d").date()
+            d_today = datetime.strptime(today_str, "%Y-%m-%d").date()
+            return max(0, (d_today - d_entry).days)
+        except Exception:
+            return 1 if entry_date_str < today_str else 0
+
+    def _should_carry_s3_btst_eod(self, pos: dict, today_str: str, net_pct: float | None = None) -> bool:
+        if pos.get("strategy") != "S3" or not bool(pos.get("btst", False)):
+            return False
+        btst_cfg = self._s3_btst_cfg()
+        max_days = max(0, int(btst_cfg.get("max_overnight_days", 1)))
+        if self._s3_overnight_days(pos, today_str) >= max_days:
+            return False
+        min_carry_pct = btst_cfg.get("carry_only_if_mtm_above_pct")
+        if min_carry_pct is not None and net_pct is not None and float(net_pct) < float(min_carry_pct):
+            return False
+        return True
+
+    def _is_s3_btst_exit_due(self, pos: dict, today_str: str) -> bool:
+        if pos.get("strategy") != "S3" or not bool(pos.get("btst", False)):
+            return False
+        return self._s3_overnight_days(pos, today_str) >= 1
+
+    def _resolve_s3_contracts(
+        self,
+        sym: str,
+        direction: str,
+        spot: float,
+        today_str: str,
+        is_btst: bool,
+        min_dte_days: int = 0,
+        allow_next_month_roll: bool = True,
+    ) -> tuple[dict | None, dict | None, str, str | None]:
+        """Select Future + ITM-Hedge Option contracts respecting 0DTE/near-expiry roll guards."""
+        itm_depth = int(self.s3_cfg.get("hedge_itm_depth", 1))
+        hedge_opt_type = (
+            str(self.s3_cfg.get("long_hedge_option_type", "PE"))
+            if direction == "LONG"
+            else str(self.s3_cfg.get("short_hedge_option_type", "CE"))
+        )
+
+        fut = self.catalog.get_current_month_future(sym)
+        if not fut:
+            return None, None, hedge_opt_type, f"No active {sym} NFO future contract."
+
+        eff_min_dte = max(0, int(min_dte_days)) if is_btst else -1
+        if is_btst:
+            fut_dte = self._contract_dte_days(fut.get("expiry"), today_str)
+            if fut_dte is not None and fut_dte <= eff_min_dte:
+                rolled_fut = None
+                if allow_next_month_roll:
+                    for alt_fut in self.catalog.futures_by_name.get(sym, []):
+                        alt_dte = self._contract_dte_days(alt_fut.get("expiry"), today_str)
+                        if alt_dte is not None and alt_dte > eff_min_dte:
+                            rolled_fut = alt_fut
+                            break
+                if rolled_fut is None and eff_min_dte == 0:
+                    # Manual BTST fallback when test CSV has only a single future row
+                    for alt_fut in self.catalog.futures_by_name.get(sym, []):
+                        if str(alt_fut.get("expiry") or "") > today_str:
+                            rolled_fut = alt_fut
+                            break
+                if rolled_fut is not None:
+                    fut = rolled_fut
+                elif eff_min_dte > 0:
+                    return None, None, hedge_opt_type, f"{sym} future expires in {fut_dte}d (<= {eff_min_dte} DTE guard)"
+
+        hedge_exp = None
+        if is_btst:
+            exps = self.catalog.get_option_expiries(sym)
+            safe_exps = []
+            for e in exps:
+                e_dte = self._contract_dte_days(e, today_str)
+                if e_dte is not None and e_dte > eff_min_dte:
+                    safe_exps.append(e)
+            if safe_exps:
+                fut_exp = str(fut.get("expiry") or "")
+                hedge_exp = fut_exp if fut_exp in safe_exps else safe_exps[0]
+            elif eff_min_dte > 0:
+                return None, None, hedge_opt_type, f"{sym} option expiry within <= {eff_min_dte} DTE guard"
+
+        hedge_contract = self.catalog.pick_option_contract(sym, hedge_opt_type, spot, f"ITM{itm_depth}", expiry=hedge_exp)
+        if not hedge_contract:
+            return fut, None, hedge_opt_type, f"No ITM-{itm_depth} {hedge_opt_type} option found for {sym}."
+        return fut, hedge_contract, hedge_opt_type, None
+
+    def _preflight_s3_auto_candidate(
+        self,
+        sym: str,
+        direction: str,
+        pct_chg: float | None,
+        btst_cfg: dict,
+        today_str: str,
+        lots_val: int,
+        rem_budget: float | None,
+    ) -> tuple[bool, dict | None, dict | None, str]:
+        """Run all Option-3 Auto-BTST guards (%Change, DTE, EMA, ADX/ATR, Quotes/Spread, Budget) before placing Leg 1."""
+        sym_up = str(sym or "").strip().upper()
+        if sym_up in self._s1_excluded_symbols():
+            return False, None, None, f"{sym_up}: excluded symbol"
+
+        with self.lock:
+            if f"S3:{sym_up}" in self.positions:
+                return False, None, None, f"{sym_up}: S3 already open"
+            if sym_up in self.s3_entered_today:
+                return False, None, None, f"{sym_up}: already attempted S3 today"
+            if bool(btst_cfg.get("avoid_duplicate_s1_s2_symbol", True)):
+                if f"S1:{sym_up}" in self.positions or f"S2:{sym_up}" in self.positions:
+                    return False, None, None, f"{sym_up}: active in S1/S2"
+
+        # 1) %Change exhaustion / flatness guard
+        min_pct = btst_cfg.get("min_pct_change")
+        max_pct = btst_cfg.get("max_pct_change")
+        if pct_chg is not None:
+            abs_pct = abs(float(pct_chg))
+            if direction == "LONG" and float(pct_chg) < 0:
+                return False, None, None, f"{sym_up}: negative %Change ({pct_chg:+.2f}%) for LONG"
+            if direction == "SHORT" and float(pct_chg) > 0:
+                return False, None, None, f"{sym_up}: positive %Change ({pct_chg:+.2f}%) for SHORT"
+            if min_pct is not None and abs_pct < float(min_pct):
+                return False, None, None, f"{sym_up}: |%Chg| {abs_pct:.2f}% < min {float(min_pct):.2f}%"
+            if max_pct is not None and abs_pct > float(max_pct):
+                return False, None, None, f"{sym_up}: |%Chg| {abs_pct:.2f}% > max {float(max_pct):.2f}% (overextended)"
+
+        # 2) Spot & near-expiry / 0DTE roll guard
+        spot = self._get_spot_price(sym_up)
+        if not spot:
+            return False, None, None, f"{sym_up}: spot price unavailable"
+
+        min_dte = int(btst_cfg.get("skip_within_dte_days", 2))
+        allow_roll = bool(btst_cfg.get("auto_roll_near_expiry_next_month", True))
+        fut, hedge_contract, _, res_err = self._resolve_s3_contracts(
+            sym_up, direction, spot, today_str, is_btst=True, min_dte_days=min_dte, allow_next_month_roll=allow_roll
+        )
+        if res_err or not fut or not hedge_contract:
+            return False, None, None, res_err or f"{sym_up}: contract selection failed"
+
+        # 3) Stock 5m EMA alignment + ADX(14) + ATR% overnight quality guards
+        df = self._fetch_5m_candles("NFO", int(fut["instrument_token"]))
+        if bool(btst_cfg.get("require_stock_ema_alignment", True)):
+            fast_p = int(btst_cfg.get("nifty_fast_ema_period", 5))
+            slow_p = int(btst_cfg.get("nifty_slow_ema_period", 20))
+            st_dir, ema_f, ema_s, _ = evaluate_ema_regime(df, fast_period=fast_p, slow_period=slow_p)
+            want_dir = "BULLISH" if direction == "LONG" else "BEARISH"
+            if st_dir != want_dir:
+                return False, None, None, f"{sym_up}: 5m EMA({fast_p}/{slow_p})={st_dir or 'NEUTRAL'} ({ema_f:.1f}/{ema_s:.1f}) != {want_dir}"
+
+        slope_bars = max(1, int(btst_cfg.get("adx_slope_bars", 3)))
+        metrics = extract_latest_adx_atr(df, period=14, slope_bars=slope_bars)
+        if metrics is not None:
+            adx14 = float(metrics["adx14"])
+            adx_sl = float(metrics["adx14_slope"])
+            atr_pct = float(metrics["atr14_pct"])
+            if bool(btst_cfg.get("require_rising_adx", True)) and adx_sl <= 0.0:
+                return False, None, None, f"{sym_up}: 5m ADX(14) slope {adx_sl:+.2f} <= 0"
+            min_adx = btst_cfg.get("min_entry_adx")
+            if min_adx is not None and float(min_adx) > 0 and adx14 < float(min_adx):
+                return False, None, None, f"{sym_up}: ADX {adx14:.1f} < min {float(min_adx):.1f}"
+            max_adx = btst_cfg.get("max_entry_adx")
+            if max_adx is not None and float(max_adx) > 0 and adx14 >= float(max_adx):
+                return False, None, None, f"{sym_up}: ADX {adx14:.1f} >= max {float(max_adx):.1f} (exhausted)"
+            min_atr = btst_cfg.get("min_entry_atr_pct")
+            if min_atr is not None and float(min_atr) > 0 and atr_pct < float(min_atr):
+                return False, None, None, f"{sym_up}: ATR {atr_pct:.2f}% < min {float(min_atr):.2f}%"
+            max_atr = btst_cfg.get("max_entry_atr_pct")
+            if max_atr is not None and float(max_atr) > 0 and atr_pct > float(max_atr):
+                return False, None, None, f"{sym_up}: ATR {atr_pct:.2f}% > max {float(max_atr):.2f}% (too volatile)"
+
+        # 4) Pre-flight BOTH Leg-1 Option AND Leg-2 Future quotes (freshness + spread + budget cap) BEFORE buying Leg 1
+        hq, h_err = self._get_live_quote("NFO", hedge_contract["tradingsymbol"], int(hedge_contract["instrument_token"]))
+        if not hq:
+            return False, None, None, f"{sym_up}: hedge quote error ({h_err})"
+        ok_hq, hq_why = validate_quote_guard(hq, max_spread_pct=self.max_spread_pct, max_ltp_age_seconds=self.max_ltp_age)
+        if not ok_hq:
+            return False, None, None, f"{sym_up}: hedge quote guard ({hq_why})"
+
+        fq, f_err = self._get_live_quote("NFO", fut["tradingsymbol"], int(fut["instrument_token"]))
+        if not fq:
+            return False, None, None, f"{sym_up}: future quote error ({f_err})"
+        ok_fq, fq_why = validate_quote_guard(fq, max_spread_pct=self.max_spread_pct, max_ltp_age_seconds=self.max_ltp_age)
+        if not ok_fq:
+            return False, None, None, f"{sym_up}: future quote guard ({fq_why})"
+
+        est_hedge_px = extract_execution_price(hq, "BUY", self.order_price_type, float(hedge_contract["tick_size"]))
+        est_hedge_cap = est_hedge_px * int(hedge_contract["lot_size"]) * lots_val
+        max_hedge_cap = float(btst_cfg.get("max_hedge_capital_per_trade") or 0.0)
+        if max_hedge_cap > 0 and est_hedge_cap > max_hedge_cap:
+            return False, None, None, f"{sym_up}: hedge cost Rs.{est_hedge_cap:,.0f} > cap Rs.{max_hedge_cap:,.0f}"
+        if rem_budget is not None and est_hedge_cap > rem_budget:
+            return False, None, None, f"{sym_up}: hedge cost Rs.{est_hedge_cap:,.0f} > free budget Rs.{rem_budget:,.0f}"
+
+        return True, fut, hedge_contract, "OK"
+
+    def run_strategy_3_scan(self, force: bool = False) -> tuple[bool, str]:
+        """Run Option-3 Strategy 3 Auto-BTST late-day scan & hedged pair entry with full safety guards."""
+        with self._s3_scan_lock:
+            return self._run_strategy_3_scan_locked(force=force)
+
+    def _run_strategy_3_scan_locked(self, force: bool = False) -> tuple[bool, str]:
+        if not self.s3_cfg.get("enabled", True):
+            return False, "Strategy 3 is disabled."
+        btst_cfg = self._s3_btst_cfg()
+        if not bool(btst_cfg.get("enabled", False)):
+            return False, "Strategy 3 BTST is disabled."
+        if not force and not self._s3_auto_enabled():
+            return False, "Strategy 3 Auto-BTST mode is disabled."
+        can_trade, gate_msg = self._can_open_new_trade()
+        if not can_trade:
+            return False, gate_msg
+        if self.paused and not force:
+            return False, "Bot is paused."
+
+        now = self._now_fn()
+        today_str = now.strftime("%Y-%m-%d")
+        hm = now.strftime("%H:%M")
+        start_hm = str(btst_cfg.get("auto_entry_start_time", "14:55")).strip()
+        cutoff_hm = str(btst_cfg.get("auto_entry_cutoff_time", "15:10")).strip()
+        if not force and not (start_hm <= hm <= cutoff_hm):
+            return False, f"Outside Strategy 3 Auto-BTST window ({start_hm}-{cutoff_hm}, now {hm})."
+
+        max_open = max(1, int(btst_cfg.get("max_open_positions", 1)))
+        max_auto_day = max(1, int(btst_cfg.get("max_auto_entries_per_day", 1)))
+        with self.lock:
+            s3_open = [p for p in self.positions.values() if p.get("strategy") == "S3"]
+            if len(s3_open) >= max_open:
+                return False, f"Strategy 3 already at max open positions ({len(s3_open)}/{max_open})."
+            if self.s3_auto_entries_today >= max_auto_day:
+                return False, f"Strategy 3 Auto-BTST daily limit reached ({self.s3_auto_entries_today}/{max_auto_day})."
+
+        # Guard: Do not open fresh overnight risk if net day loss already breaches threshold
+        max_day_loss_pct = float(btst_cfg.get("max_day_loss_to_enter_pct", 10.0) or 0.0)
+        tot_limit = float(self.defaults.get("total_capital_limit") or 0.0)
+        if tot_limit > 0 and max_day_loss_pct > 0:
+            mtms = self._refresh_all_positions_mtm()
+            with self.lock:
+                net_day = self.daily_realized_pnl + sum(u for u, _ in mtms.values())
+            day_floor = -(tot_limit * (max_day_loss_pct / 100.0))
+            if net_day <= day_floor:
+                return False, f"S3 Auto-BTST blocked: net day P&L Rs.{net_day:,.2f} <= -{max_day_loss_pct:.1f}% guard (Rs.{day_floor:,.0f})."
+
+        rem_budget = self._available_budget_for_strategy(self.s3_cfg, "S3")
+        if rem_budget is not None and rem_budget <= 0:
+            return False, f"S3 Auto-BTST blocked: no free capital budget (Rs.{rem_budget:,.0f})."
+
+        # Determine BTST direction via NIFTY regime
+        if bool(btst_cfg.get("nifty_regime_filter_enabled", True)):
+            reg_opt, regime_msg = self._get_index_ema_regime(
+                index_sym=str(btst_cfg.get("nifty_regime_symbol", "NIFTY")),
+                fast_p=int(btst_cfg.get("nifty_fast_ema_period", 5)),
+                slow_p=int(btst_cfg.get("nifty_slow_ema_period", 20)),
+                bear_buf=float(btst_cfg.get("nifty_bearish_buffer_pct", 0.05) or 0.0),
+                store_attr="s3_nifty_regime",
+            )
+            if not reg_opt:
+                return False, f"S3 Auto-BTST skipped: neutral NIFTY regime ({regime_msg})."
+            if reg_opt == "PE" and not bool(btst_cfg.get("allow_short_btst", True)):
+                return False, f"S3 Auto-BTST skipped: bearish NIFTY ({regime_msg}) and allow_short_btst=false."
+            direction = "LONG" if reg_opt == "CE" else "SHORT"
+            scan_opt = reg_opt
+        else:
+            direction = "LONG"
+            scan_opt = "CE"
+            regime_msg = "NIFTY regime filter disabled -> LONG"
+
+        scanner_cfg = self.defaults.get("scanner", {}) or {}
+        if scan_opt == "PE":
+            raw_links = btst_cfg.get("put_links") or self.s1_cfg.get("put_links") or scanner_cfg.get("put_links") or []
+        else:
+            raw_links = btst_cfg.get("call_links") or self.s1_cfg.get("call_links") or scanner_cfg.get("call_links") or scanner_cfg.get("links") or []
+        links = [str(u).strip() for u in (raw_links or []) if str(u).strip()]
+        if not links:
+            return False, f"No Chartink scan links configured for S3 Auto-BTST ({scan_opt})."
+
+        sort_by_pct = bool(btst_cfg.get("sort_by_pct_change", scanner_cfg.get("sort_by_pct_change", True)))
+        look_top_n = max(1, int(btst_cfg.get("look_top_n", 5)))
+        excluded = self._s1_excluded_symbols()
+        collected = self._fetch_sorted_scan_candidates(links, scan_opt, excluded, sort_by_pct)
+        if not collected:
+            return False, f"S3 Auto-BTST ({direction}): no Chartink candidates ({regime_msg})."
+
+        lots_val = int(btst_cfg.get("lots") or self.s3_cfg.get("lots") or self.defaults.get("quantity_with_hedge_lots", 1))
+        notes = []
+        for item in collected[:look_top_n]:
+            sym = item["nsecode"]
+            pct_chg = parse_pct_change(item)
+            ok_pre, fut, hedge_contract, why = self._preflight_s3_auto_candidate(
+                sym, direction, pct_chg, btst_cfg, today_str, lots_val, rem_budget
+            )
+            if not ok_pre:
+                notes.append(why)
+                continue
+
+            ok_ent, ent_msg = self.enter_hedge_position(
+                sym,
+                direction,
+                lots=lots_val,
+                btst=True,
+                fut_override=fut,
+                hedge_contract_override=hedge_contract,
+                auto_entry=True,
+            )
+            if ok_ent:
+                log.info(f"[S3 AUTO-BTST] Entered {ent_msg} ({regime_msg})")
+                return True, f"Strategy 3 Auto-BTST ({regime_msg}): {ent_msg}"
+            notes.append(f"{sym}: {ent_msg}")
+
+        return False, f"S3 Auto-BTST ({direction}): no candidate passed guards ({'; '.join(notes[:4])})."
+
+    def enter_hedge_position(
+        self,
+        symbol: str,
+        direction: str,
+        lots: int | None = None,
+        btst: bool | None = None,
+        fut_override: dict | None = None,
+        hedge_contract_override: dict | None = None,
+        auto_entry: bool = False,
+    ) -> tuple[bool, str]:
         if not self.s3_cfg.get("enabled", True):
             return False, "Strategy 3 is disabled. Run 'enable 3' or 'enable all' to activate."
         can_trade, gate_msg = self._can_open_new_trade()
@@ -1519,21 +1901,30 @@ class LaxmiStrategyManager:
             if pos_id in self.positions:
                 return False, f"Strategy 3 hedge position already active for {sym}."
 
-        fut = self.catalog.get_current_month_future(sym)
+        btst_cfg = self._s3_btst_cfg()
+        is_btst = bool(btst_cfg.get("enabled", False)) if btst is None else bool(btst)
+        now_dt = self._now_fn()
+        today_str = now_dt.strftime("%Y-%m-%d")
+
         spot = self._get_spot_price(sym)
-        if not fut or not spot:
+        if not spot:
             return False, f"Symbol '{sym}' not found in active NFO futures/quotes."
 
-        lots_val = int(lots or self.s3_cfg.get("lots") or self.defaults.get("quantity_with_hedge_lots", 1))
+        if fut_override is not None and hedge_contract_override is not None:
+            fut = fut_override
+            hedge_contract = hedge_contract_override
+            hedge_opt_type = str(hedge_contract.get("instrument_type") or (
+                self.s3_cfg.get("long_hedge_option_type", "PE") if direction == "LONG" else self.s3_cfg.get("short_hedge_option_type", "CE")
+            ))
+        else:
+            fut, hedge_contract, hedge_opt_type, res_err = self._resolve_s3_contracts(
+                sym, direction, spot, today_str, is_btst=is_btst, min_dte_days=0, allow_next_month_roll=True
+            )
+            if res_err or not fut or not hedge_contract:
+                return False, res_err or f"Symbol '{sym}' contracts unavailable."
+
         itm_depth = int(self.s3_cfg.get("hedge_itm_depth", 1))
-        hedge_opt_type = (
-            str(self.s3_cfg.get("long_hedge_option_type", "PE"))
-            if direction == "LONG"
-            else str(self.s3_cfg.get("short_hedge_option_type", "CE"))
-        )
-        hedge_contract = self.catalog.pick_option_contract(sym, hedge_opt_type, spot, f"ITM{itm_depth}")
-        if not hedge_contract:
-            return False, f"No ITM-{itm_depth} {hedge_opt_type} option found for {sym}."
+        lots_val = int(lots or self.s3_cfg.get("lots") or self.defaults.get("quantity_with_hedge_lots", 1))
 
         hedge_qty = int(hedge_contract["lot_size"]) * lots_val
         fut_qty = int(fut["lot_size"]) * lots_val
@@ -1559,8 +1950,11 @@ class LaxmiStrategyManager:
             return False, f"Leg 2 Future failed ({msg2}); rolled back Leg 1 hedge."
 
         hedge_cap = round(hedge_px * hedge_qty, 2)
-        now_hm = self._now_fn().strftime("%H:%M")
+        now_hm = now_dt.strftime("%H:%M")
         with self.lock:
+            self.s3_entered_today.add(sym)
+            if auto_entry:
+                self.s3_auto_entries_today += 1
             self.positions[pos_id] = {
                 "id": pos_id,
                 "strategy": "S3",
@@ -1571,7 +1965,10 @@ class LaxmiStrategyManager:
                 "capital_deployed": hedge_cap,
                 "realized_pnl": 0.0,
                 "entry_ts": self._time_fn(),
+                "entry_date": today_str,
                 "entry_time": now_hm,
+                "btst": is_btst,
+                "auto_btst": bool(auto_entry),
                 "hedge_leg": {
                     "exchange": "NFO",
                     "tradingsymbol": hedge_contract["tradingsymbol"],
@@ -1599,8 +1996,9 @@ class LaxmiStrategyManager:
             self.peak_capital_deployed += hedge_cap
             self._save_state()
         self._subscribe_tokens([int(hedge_contract["instrument_token"]), int(fut["instrument_token"])])
+        btst_tag = f" [BTST exit T+1 {btst_cfg.get('next_day_exit_time', '09:40')}]" if is_btst else ""
         return True, (
-            f"[S3] {direction} {sym}: Leg1 {hedge_contract['tradingsymbol']} @ {hedge_px:.2f} | "
+            f"[S3] {direction} {sym}{btst_tag}: Leg1 {hedge_contract['tradingsymbol']} @ {hedge_px:.2f} | "
             f"Leg2 {fut_side} {fut['tradingsymbol']} @ {fut_px:.2f}"
         )
 
@@ -1714,6 +2112,8 @@ class LaxmiStrategyManager:
             self.eod_done_today = False
             self.s1_entered_today.clear()
             self.s1_reentry_watch.clear()
+            self.s3_entered_today.clear()
+            self.s3_auto_entries_today = 0
             self.last_candle_ts.clear()
             self.last_scan_ts = 0.0
             self._auto_exit_failures.clear()
@@ -1770,24 +2170,51 @@ class LaxmiStrategyManager:
                 log.info(f"[S1 SESSION END {s1_session_end}] Squaring off {pid} to release capital for afternoon session.")
                 self.exit_position(pid, reason=f"S1_SESSION_END_{s1_session_end}", manual=False)
 
-        # Hard EOD square-off at 15:15
+        today_str = now.strftime("%Y-%m-%d")
+
+        # Next-day BTST square-off for carried Strategy 3 positions (default 09:40 -> frees margin before S1 at 09:45)
+        btst_exit_hm = str(self._s3_btst_cfg().get("next_day_exit_time") or "09:40").strip()
+        if btst_exit_hm and hm >= btst_exit_hm:
+            with self.lock:
+                s3_btst_due = [
+                    k for k, p in self.positions.items()
+                    if self._is_s3_btst_exit_due(p, today_str)
+                ]
+            for pid in s3_btst_due:
+                log.info(f"[S3 BTST {btst_exit_hm}] Squaring off carried {pid} so margin is free for S1.")
+                self.exit_position(pid, reason=f"S3_BTST_EXIT_{btst_exit_hm}", manual=False)
+
+        # Hard EOD square-off at 15:15 (carries eligible S3 BTST positions overnight)
         if hm >= self.eod_time and not self.eod_done_today:
             with self.lock:
-                has_pos = bool(self.positions)
+                eod_close_ids = []
+                eod_carry_ids = []
+                for k, p in self.positions.items():
+                    unr_k, cap_k = mtms.get(k) or (0.0, float(p.get("capital_deployed") or 1.0))
+                    net_pct_k = ((float(p.get("realized_pnl", 0.0)) + unr_k) / cap_k) * 100.0 if cap_k > 0 else 0.0
+                    if self._should_carry_s3_btst_eod(p, today_str, net_pct=net_pct_k):
+                        eod_carry_ids.append(k)
+                    else:
+                        eod_close_ids.append(k)
             self.eod_done_today = True
-            if has_pos:
-                log.info(f"[EOD {self.eod_time}] Squaring off all active positions.")
-                self.exit_position("ALL", reason=f"EOD_{self.eod_time}", manual=False)
-            return
+            for pid in eod_close_ids:
+                log.info(f"[EOD {self.eod_time}] Squaring off active position {pid}.")
+                self.exit_position(pid, reason=f"EOD_{self.eod_time}", manual=False)
+            if eod_carry_ids:
+                log.info(f"[EOD {self.eod_time}] Carrying S3 BTST overnight until T+1 {btst_exit_hm}: {', '.join(eod_carry_ids)}")
+            if not eod_carry_ids:
+                return
 
-        # Periodic Strategy 1 & Strategy 4 Scanners (non-blocking S1 scan when background monitor is active)
+        # Periodic Strategy 1, Strategy 3 Auto-BTST & Strategy 4 Scanners
         now_t = self._time_fn()
-        if (now_t - self.last_scan_ts) >= self.scan_refresh_sec:
+        if hm < self.eod_time and (now_t - self.last_scan_ts) >= self.scan_refresh_sec:
             self.last_scan_ts = now_t
             if self.running:
                 self._trigger_async_s1_scan()
             else:
                 self.run_strategy_1_scan(force=False)
+            if self._s3_auto_enabled():
+                self.run_strategy_3_scan(force=False)
             self.run_strategy_4_scan(force=False)
 
         with self.lock:
@@ -2066,6 +2493,9 @@ class LaxmiStrategyManager:
         pos_cfg = self._strategy_cfg_for(pos.get("strategy"))
         if not bool(pos_cfg.get("apply_max_hold_rule", True)):
             return False
+        if pos.get("strategy") == "S3" and bool(pos.get("btst", False)):
+            if bool(self._s3_btst_cfg().get("disable_max_hold_rule", True)):
+                return False
         if int(pos.get("multi_lot_stage", 0)) > 0:
             return False
         mins_held = (self._time_fn() - float(pos.get("entry_ts", self._time_fn()))) / 60.0
@@ -2266,10 +2696,55 @@ class LaxmiStrategyManager:
                 self.positions.pop(pos_id, None)
             self._save_state()
 
+    def _update_and_check_s3_profit_lock(self, pos: dict, net_pct: float) -> bool:
+        """Ratchet S3 profit-lock floor % on combined net MTM% (+12% -> +2% BE, +15%+ -> 55% peak keep) and book exit on breach."""
+        pl_cfg = self._s3_profit_lock_cfg()
+        if not bool(pl_cfg.get("enabled", False)):
+            return False
+
+        prev_peak = float(pos.get("peak_profit_pct") or 0.0)
+        peak_pct = max(prev_peak, float(net_pct))
+        be_trig = float(pl_cfg.get("breakeven_trigger_pct", 12.0))
+        be_floor = float(
+            pl_cfg.get(
+                "breakeven_floor_pct",
+                (float(pl_cfg.get("breakeven_sl_multiplier", 1.02)) - 1.0) * 100.0,
+            )
+        )
+        pk_trig = float(pl_cfg.get("peak_trail_trigger_pct", 15.0))
+        pk_keep = float(pl_cfg.get("peak_trail_keep_frac", 0.55))
+
+        prev_floor = pos.get("profit_lock_floor_pct")
+        new_floor = float(prev_floor) if prev_floor is not None else None
+        if be_trig > 0 and peak_pct >= be_trig:
+            new_floor = max(new_floor, be_floor) if new_floor is not None else round(be_floor, 2)
+        if pk_trig > 0 and pk_keep > 0 and peak_pct >= pk_trig:
+            pk_floor = round(peak_pct * pk_keep, 2)
+            new_floor = max(new_floor, pk_floor) if new_floor is not None else pk_floor
+
+        with self.lock:
+            changed = (round(peak_pct, 4) != prev_peak) or (new_floor != prev_floor)
+            pos["peak_profit_pct"] = round(peak_pct, 4)
+            if new_floor is not None:
+                pos["profit_lock_floor_pct"] = new_floor
+            if changed:
+                self._save_state()
+
+        if new_floor is not None and float(net_pct) <= new_floor:
+            log.info(
+                f"[S3 PROFIT LOCK] {pos['id']} MTM {net_pct:.2f}% <= locked floor {new_floor:.2f}% "
+                f"(peak {peak_pct:.2f}%); booking exit."
+            )
+            self.exit_position(pos["id"], reason=f"S3_PROFIT_LOCK_{new_floor:.2f}PCT", manual=False)
+            return True
+        return False
+
     def _monitor_strategy_3(self, pos: dict, net_pct: float | None = None) -> None:
         if net_pct is None:
             unr, cap = self._compute_position_mtm(pos)
             net_pct = ((float(pos.get("realized_pnl", 0.0)) + unr) / cap) * 100.0 if cap > 0 else 0.0
+        if self._update_and_check_s3_profit_lock(pos, net_pct):
+            return
         if self._check_max_hold_exit(pos, net_pct):
             return
         if not bool(self.s3_cfg.get("rotation_enabled", True)):
@@ -2796,6 +3271,13 @@ class LaxmiStrategyManager:
                     "hedge_itm_depth": int(self.s3_cfg.get("hedge_itm_depth", 1)),
                     "multi_order_gap_seconds": float(self.s3_cfg.get("multi_order_gap_seconds", self.multi_order_gap)),
                     "rotation_enabled": bool(self.s3_cfg.get("rotation_enabled", True)),
+                    "max_loss_pct": float(self.s3_cfg.get("max_loss_pct", 15.0)),
+                    "profit_lock_enabled": bool(self._s3_profit_lock_cfg().get("enabled", False)),
+                    "btst_enabled": bool(self._s3_btst_cfg().get("enabled", False)),
+                    "btst_auto_enabled": bool(self._s3_btst_cfg().get("auto_enabled", False)),
+                    "btst_auto_entry_start_time": str(self._s3_btst_cfg().get("auto_entry_start_time", "14:55")),
+                    "btst_auto_entry_cutoff_time": str(self._s3_btst_cfg().get("auto_entry_cutoff_time", "15:10")),
+                    "btst_next_day_exit_time": str(self._s3_btst_cfg().get("next_day_exit_time", "09:40")),
                 },
             }
 
@@ -2885,6 +3367,20 @@ class LaxmiStrategyManager:
                     self.s3_cfg["multi_order_gap_seconds"] = max(0.0, min(30.0, float(s3_patch["multi_order_gap_seconds"])))
                 if "rotation_enabled" in s3_patch:
                     self.s3_cfg["rotation_enabled"] = bool(s3_patch["rotation_enabled"])
+                if "max_loss_pct" in s3_patch:
+                    self.s3_cfg["max_loss_pct"] = max(1.0, min(100.0, float(s3_patch["max_loss_pct"])))
+                if "profit_lock_enabled" in s3_patch:
+                    self.s3_cfg.setdefault("profit_lock", {})["enabled"] = bool(s3_patch["profit_lock_enabled"])
+                if "btst_enabled" in s3_patch:
+                    self.s3_cfg.setdefault("btst", {})["enabled"] = bool(s3_patch["btst_enabled"])
+                if "btst_auto_enabled" in s3_patch:
+                    self.s3_cfg.setdefault("btst", {})["auto_enabled"] = bool(s3_patch["btst_auto_enabled"])
+                if "btst_auto_entry_start_time" in s3_patch:
+                    self.s3_cfg.setdefault("btst", {})["auto_entry_start_time"] = str(s3_patch["btst_auto_entry_start_time"]).strip()
+                if "btst_auto_entry_cutoff_time" in s3_patch:
+                    self.s3_cfg.setdefault("btst", {})["auto_entry_cutoff_time"] = str(s3_patch["btst_auto_entry_cutoff_time"]).strip()
+                if "btst_next_day_exit_time" in s3_patch:
+                    self.s3_cfg.setdefault("btst", {})["next_day_exit_time"] = str(s3_patch["btst_next_day_exit_time"]).strip()
 
             snapshot = self.get_editable_config()
             if self.config_local_path:
@@ -2949,10 +3445,14 @@ class LaxmiStrategyManager:
                     "id": pid,
                     "strategy": pos["strategy"],
                     "symbol": pos["symbol"],
+                    "entry_date": pos.get("entry_date"),
                     "entry_time": pos.get("entry_time"),
+                    "btst": bool(pos.get("btst", False)),
                     "unrealized_pnl": unreal,
                     "realized_pnl": round(float(pos.get("realized_pnl", 0.0)), 2),
                     "runner_sl_price": pos.get("runner_sl_price"),
+                    "peak_profit_pct": pos.get("peak_profit_pct"),
+                    "profit_lock_floor_pct": pos.get("profit_lock_floor_pct"),
                     "multi_lot_stage": int(pos.get("multi_lot_stage", 0)),
                     "lots": int(pos.get("lots") or 1),
                     "legs": legs,

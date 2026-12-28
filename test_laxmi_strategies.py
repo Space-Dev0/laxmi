@@ -1653,7 +1653,29 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s1["hedge_option_type"] == "MIRROR"
     assert live_s1["apply_max_hold_rule"] is True
     assert live_cfg["strategy_2_manual_option"]["apply_max_hold_rule"] is True
-    assert live_cfg["strategy_3_hedge_position"]["apply_max_hold_rule"] is True
+    live_s3 = live_cfg["strategy_3_hedge_position"]
+    assert live_s3["entry_mode"] == "AUTO_BTST"
+    assert live_s3["apply_max_hold_rule"] is True
+    assert live_s3["rotation_enabled"] is True
+    assert live_s3["max_loss_pct"] == 15.0
+    assert live_s3["max_total_capital_budget"] == 100000.0
+    assert live_s3["profit_lock"] == {
+        "enabled": True,
+        "breakeven_trigger_pct": 20.0,
+        "breakeven_floor_pct": 3.0,
+        "peak_trail_trigger_pct": 25.0,
+        "peak_trail_keep_frac": 0.55,
+    }
+    assert live_s3["btst"]["enabled"] is True
+    assert live_s3["btst"]["next_day_exit_time"] == "09:40"
+    assert live_s3["btst"]["max_overnight_days"] == 1
+    assert live_s3["btst"]["disable_max_hold_rule"] is True
+    assert live_s3["btst"]["auto_enabled"] is True
+    assert live_s3["btst"]["auto_entry_start_time"] == "14:55"
+    assert live_s3["btst"]["auto_entry_cutoff_time"] == "15:10"
+    assert live_s3["btst"]["skip_within_dte_days"] == 2
+    assert live_s3["btst"]["max_auto_entries_per_day"] == 1
+    assert live_s3["btst"]["max_pct_change"] == 6.5
     assert live_s1["min_entry_atr_pct"] == 0.25
     assert live_s1["max_total_capital_budget"] == 200000.0
     assert live_s1["max_lots_per_position"] == 3
@@ -3503,6 +3525,379 @@ def test_strategy_1_next_month_atm_fallback_on_broker_rejection(base_cfg, tmp_pa
     ok2, msg2 = mgr2._enter_strategy_1_option("ABB", fut, "PE")
     assert ok2 is False and "OTP" in msg2
     assert calls == []
+
+
+def test_s3_rotational_profit_lock_and_btst_0940_margin_release(sample_csv, base_cfg, tmp_path):
+    """S3 stays rotational + applies profit-lock booking, carries BTST past 15:15 EOD, reloads next day, and exits at 09:40 so margin is free for S1."""
+    cfg = {
+        **base_cfg,
+        "defaults": {
+            **base_cfg["defaults"],
+            "total_capital_limit": 200000.0,
+            "square_off_time": "15:15",
+            "max_hold_minutes": 60,
+            "min_hold_continue_profit_pct": 0.0,
+        },
+        "strategy_1_auto_call": {
+            **base_cfg["strategy_1_auto_call"],
+            "enabled": False,
+        },
+        "strategy_3_hedge_position": {
+            "enabled": True,
+            "lots": 1,
+            "hedge_itm_depth": 1,
+            "long_hedge_option_type": "PE",
+            "short_hedge_option_type": "CE",
+            "keep_original_hedge_on_rotation": True,
+            "rotation_enabled": True,
+            "rotation_leg": "FUTURE_ONLY",
+            "rotation_mode": "LONG_SHORT_REVERSAL",
+            "apply_max_hold_rule": True,
+            "profit_lock": {
+                "enabled": True,
+                "breakeven_trigger_pct": 12.0,
+                "breakeven_floor_pct": 2.0,
+                "peak_trail_trigger_pct": 15.0,
+                "peak_trail_keep_frac": 0.55,
+            },
+            "btst": {
+                "enabled": True,
+                "next_day_exit_time": "09:40",
+                "max_overnight_days": 1,
+                "disable_max_hold_rule": True,
+            },
+        },
+    }
+
+    prices = {
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7430.0,
+        "ABB26DEC7600PE": 400.0,  # capital = 400 * 125 = 50,000
+        "ABB26DEC7200CE": 350.0,
+        "ABB26DEC7400CE": 200.0,
+    }
+    mc = FakeMConnect(prices, candles=[])
+    sim_now = [datetime(2026, 12, 28, 15, 0, tzinfo=IST)]
+    state_path = str(tmp_path / "s3_btst_state.json")
+
+    mgr = LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=sample_csv,
+        state_file=state_path,
+        now_fn=lambda: sim_now[0],
+        time_fn=lambda: sim_now[0].timestamp(),
+    )
+
+    # 1) Day 1 15:00 -> Enter S3 BTST via console + also S2 intraday position
+    assert main.handle_console_command("long abb", mgr)
+    assert main.handle_console_command("buy call abb", mgr)
+    assert "S3:ABB" in mgr.positions and mgr.positions["S3:ABB"]["btst"] is True
+    assert mgr.positions["S3:ABB"]["entry_date"] == "2026-12-28"
+    assert mgr._current_deployed_capital() > 50000.0
+
+    # 2) Day 1 15:15 EOD -> S2 closes cleanly, S3 BTST carries overnight!
+    sim_now[0] = datetime(2026, 12, 28, 15, 15, tzinfo=IST)
+    mgr.evaluate_once()
+    assert mgr.eod_done_today is True
+    assert "S2:ABB" not in mgr.positions
+    assert "S3:ABB" in mgr.positions
+
+    # 3) Day 2 09:05 simulated bot restart -> _load_state restores S3:ABB BTST across date boundary
+    sim_now[0] = datetime(2026, 12, 29, 9, 5, tzinfo=IST)
+    mgr2 = LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=sample_csv,
+        state_file=state_path,
+        now_fn=lambda: sim_now[0],
+        time_fn=lambda: sim_now[0].timestamp(),
+    )
+    assert list(mgr2.positions.keys()) == ["S3:ABB"]
+    assert mgr2.positions["S3:ABB"]["btst"] is True
+    assert mgr2.positions["S3:ABB"]["entry_date"] == "2026-12-28"
+    s3_cap = float(mgr2.positions["S3:ABB"]["capital_deployed"])
+    assert mgr2._current_deployed_capital("S3") == pytest.approx(s3_cap)
+    assert mgr2._available_budget_for_strategy(cfg["strategy_1_auto_call"], "S1") == pytest.approx(200000.0 - s3_cap)
+
+    # 4) Day 2 09:20 (>18 hrs held, slightly red -2% MTM) -> disable_max_hold_rule keeps BTST open,
+    #    and bearish EMA crossover STILL rotates Future BUY -> SELL!
+    sim_now[0] = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
+    fut_epx_1 = float(mgr2.positions["S3:ABB"]["future_leg"]["entry_price"])
+    prices["ABB26DECFUT"] = round(fut_epx_1 - 8.0, 2)  # -8 * 125 = -1000 (-2% on ~50,250)
+    mc.candles = _make_crossover_candles("BEARISH")
+    mgr2.evaluate_once()
+    assert "S3:ABB" in mgr2.positions
+    assert mgr2.positions["S3:ABB"]["future_leg"]["side"] == "SELL"
+    assert mgr2.positions["S3:ABB"]["hedge_leg"]["tradingsymbol"] == "ABB26DEC7600PE"
+
+    # 5) Day 2 09:40 -> BTST square-off releases ALL margin before S1 starts at 09:45
+    sim_now[0] = datetime(2026, 12, 29, 9, 40, tzinfo=IST)
+    mgr2.evaluate_once()
+    assert "S3:ABB" not in mgr2.positions
+    assert mgr2._current_deployed_capital() == 0.0
+    assert mgr2._available_budget_for_strategy(cfg["strategy_1_auto_call"], "S1") == pytest.approx(200000.0)
+
+    # 6) Verify S3 profit-lock booking style (+15%+ peak -> 55% trail floor) & 'intra' override EOD exit
+    sim_now[0] = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+    prices["ABB26DECFUT"] = 7430.0
+    prices["ABB26DEC7600PE"] = 400.0
+    mc.candles = []
+    assert main.handle_console_command("long abb", mgr2)
+    assert "S3:ABB" in mgr2.positions
+    cap2 = float(mgr2.positions["S3:ABB"]["capital_deployed"])
+    fut_epx_2 = float(mgr2.positions["S3:ABB"]["future_leg"]["entry_price"])
+    hedge_epx_2 = float(mgr2.positions["S3:ABB"]["hedge_leg"]["entry_price"])
+    prices["ABB26DEC7600PE"] = hedge_epx_2  # keep hedge leg flat for clean net_pct calculation
+
+    # Peak +20% on cap2 -> floor locks at +11.0% (20 * 0.55)
+    sim_now[0] = datetime(2026, 12, 29, 10, 10, tzinfo=IST)
+    prices["ABB26DECFUT"] = round(fut_epx_2 + (cap2 * 0.20) / 125.0, 2)
+    mgr2.evaluate_once()
+    assert mgr2.positions["S3:ABB"]["peak_profit_pct"] == pytest.approx(20.0, abs=0.2)
+    assert mgr2.positions["S3:ABB"]["profit_lock_floor_pct"] == pytest.approx(11.0, abs=0.2)
+
+    # Pull back to +10% <= +11% floor -> books out in green!
+    sim_now[0] = datetime(2026, 12, 29, 10, 15, tzinfo=IST)
+    prices["ABB26DECFUT"] = round(fut_epx_2 + (cap2 * 0.10) / 125.0, 2)
+    pnl_before = mgr2.daily_realized_pnl
+    mgr2.evaluate_once()
+    assert "S3:ABB" not in mgr2.positions
+    assert mgr2.daily_realized_pnl > pnl_before
+
+    # Manual 'intra' flag disables BTST carry and squares off at 15:15 EOD
+    sim_now[0] = datetime(2026, 12, 29, 14, 0, tzinfo=IST)
+    prices["ABB26DECFUT"] = 7430.0
+    assert main.handle_console_command("long abb intra", mgr2)
+    assert mgr2.positions["S3:ABB"]["btst"] is False
+    sim_now[0] = datetime(2026, 12, 29, 15, 15, tzinfo=IST)
+    mgr2.evaluate_once()
+    assert "S3:ABB" not in mgr2.positions
+
+
+def test_s3_auto_btst_mode_with_all_guard_measures(base_cfg, tmp_path, monkeypatch):
+    """Verify Option-3 Auto-BTST scanner enforces time, regime, day-loss, DTE, duplicate, %Chg, ADX/ATR, EMA, quote/budget, and EOD carry guards."""
+    exp_near = "2026-12-29"   # 1 DTE on Dec 28 -> triggers <= 2 DTE guard!
+    exp_next = "2027-01-28"   # 31 DTE -> safe rollover target
+    csv_p = tmp_path / "inst_s3_auto.csv"
+    csv_p.write_text("\n".join([
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+        "990,990,NIFTY-EQ,NIFTY,, , ,0.05,1,EQ,NSE,NSE",
+        f"99901,99901,NIFTY26DECFUT,NIFTY,,{exp_next},0,0.05,65,XX,NFO,NFO",
+        "13,13,ABB-EQ,ABB INDIA LTD,, , ,0.05,1,EQ,NSE,NSE",
+        f"58879,58879,ABB26DECFUT,ABB,,{exp_next},0,0.05,125,XX,NFO,NFO",
+        f"70152,70152,ABB26DEC7600PE,ABB,,{exp_next},7600,0.05,125,PE,NFO,NFO",
+        "14,14,HAL-EQ,HINDUSTAN AERO,, , ,0.05,1,EQ,NSE,NSE",
+        f"60001,60001,HAL26DECFUT,HAL,,{exp_near},0,0.05,150,XX,NFO,NFO",
+        f"60002,60002,HAL27JANFUT,HAL,,{exp_next},0,0.05,150,XX,NFO,NFO",
+        f"61001,61001,HAL26DEC4100PE,HAL,,{exp_near},4100,0.05,150,PE,NFO,NFO",
+        f"61002,61002,HAL27JAN4100PE,HAL,,{exp_next},4100,0.05,150,PE,NFO,NFO",
+        "15,15,TCS-EQ,TCS,, , ,0.05,1,EQ,NSE,NSE",
+        f"62001,62001,TCS26DECFUT,TCS,,{exp_near},0,0.05,175,XX,NFO,NFO",
+        f"62002,62002,TCS26DEC3600PE,TCS,,{exp_near},3600,0.05,175,PE,NFO,NFO",
+        "16,16,RELIANCE-EQ,RELIANCE,, , ,0.05,1,EQ,NSE,NSE",
+        f"63001,63001,RELIANCE27JANFUT,RELIANCE,,{exp_next},0,0.05,500,XX,NFO,NFO",
+        f"63002,63002,RELIANCE27JAN1300PE,RELIANCE,,{exp_next},1300,0.05,500,PE,NFO,NFO",
+    ]), encoding="utf-8")
+
+    def _mk_ohlc_trend(bullish: bool, dt_end: datetime, base: float = 4000.0, slope: float = 8.0, spread: float = 10.0):
+        rows = []
+        # 30 flat bars then 10 steadily expanding directional bars so ADX rises cleanly (~22-35) without exhausting
+        for i in range(40):
+            if i < 28:
+                c = base + (2.0 if i % 2 == 0 else -2.0)
+                h, l = c + spread * 0.4, c - spread * 0.4
+            else:
+                step = i - 27
+                c = base + (step * slope if bullish else -step * slope)
+                h, l = c + spread * 0.7, c - spread * 0.5
+            rows.append({"dt": dt_end - timedelta(minutes=5 * (39 - i)), "open": c - 1.0, "high": h, "low": l, "close": c, "volume": 1000.0})
+        df = pd.DataFrame(rows)
+        df["ema_c5"] = df["close"].ewm(span=5, adjust=False).mean()
+        df["ema_h14"] = df["high"].ewm(span=14, adjust=False).mean()
+        df["ema_c20"] = df["close"].ewm(span=20, adjust=False).mean()
+        df["ema_l14"] = df["low"].ewm(span=14, adjust=False).mean()
+        return compute_wilder_adx_atr(df, period=14, slope_bars=3)
+
+    cfg = {
+        **base_cfg,
+        "defaults": {
+            **base_cfg["defaults"],
+            "total_capital_limit": 200000.0,
+            "square_off_time": "15:15",
+            "max_hold_minutes": 60,
+            "min_hold_continue_profit_pct": 0.0,
+            "scanner": {"call_links": ["https://chartink.com/screener/btst-ce"], "put_links": ["https://chartink.com/screener/btst-pe"]},
+        },
+        "strategy_1_auto_call": {**base_cfg["strategy_1_auto_call"], "enabled": False},
+        "strategy_3_hedge_position": {
+            "enabled": True,
+            "entry_mode": "AUTO_BTST",
+            "lots": 1,
+            "hedge_itm_depth": 1,
+            "long_hedge_option_type": "PE",
+            "short_hedge_option_type": "CE",
+            "keep_original_hedge_on_rotation": True,
+            "rotation_enabled": True,
+            "max_loss_pct": 15.0,
+            "max_total_capital_budget": 100000.0,
+            "apply_max_hold_rule": True,
+            "profit_lock": {"enabled": True, "breakeven_trigger_pct": 12.0, "breakeven_floor_pct": 2.0, "peak_trail_trigger_pct": 15.0, "peak_trail_keep_frac": 0.55},
+            "btst": {
+                "enabled": True,
+                "next_day_exit_time": "09:40",
+                "max_overnight_days": 1,
+                "disable_max_hold_rule": True,
+                "auto_enabled": True,
+                "auto_entry_start_time": "14:55",
+                "auto_entry_cutoff_time": "15:10",
+                "max_open_positions": 1,
+                "max_auto_entries_per_day": 1,
+                "look_top_n": 5,
+                "sort_by_pct_change": True,
+                "nifty_regime_filter_enabled": True,
+                "nifty_regime_symbol": "NIFTY",
+                "nifty_fast_ema_period": 5,
+                "nifty_slow_ema_period": 20,
+                "nifty_bearish_buffer_pct": 0.05,
+                "allow_short_btst": True,
+                "require_stock_ema_alignment": True,
+                "require_rising_adx": True,
+                "min_entry_adx": 15.0,
+                "max_entry_adx": 45.0,
+                "min_entry_atr_pct": 0.15,
+                "max_entry_atr_pct": 1.50,
+                "min_pct_change": 0.5,
+                "max_pct_change": 5.0,
+                "skip_within_dte_days": 2,
+                "auto_roll_near_expiry_next_month": True,
+                "max_hedge_capital_per_trade": 65000.0,
+                "avoid_duplicate_s1_s2_symbol": True,
+                "max_day_loss_to_enter_pct": 10.0,
+                "carry_only_if_mtm_above_pct": -5.0,
+            },
+        },
+    }
+
+    prices = {
+        "NIFTY-EQ": 25500.0,
+        "NIFTY26DECFUT": 25550.0,
+        "ABB-EQ": 7405.0,
+        "ABB26DECFUT": 7430.0,
+        "ABB26DEC7600PE": 400.0,
+        "HAL-EQ": 4005.0,
+        "HAL26DECFUT": 4010.0,
+        "HAL27JANFUT": 4025.0,
+        "HAL26DEC4100PE": 180.0,
+        "HAL27JAN4100PE": 220.0,  # 220 * 150 = 33,000 <= 65,000 cap!
+        "TCS-EQ": 3500.0,
+        "TCS26DECFUT": 3510.0,
+        "TCS26DEC3600PE": 140.0,
+        "RELIANCE-EQ": 1250.0,
+        "RELIANCE27JANFUT": 1255.0,
+        "RELIANCE27JAN1300PE": 150.0,  # 150 * 500 = 75,000 > 65,000 cap!
+    }
+    mc = FakeMConnect(prices)
+    # Give clean bid/ask depth on HAL contracts so simulated EOD MTM stays well above -5% carry threshold
+    orig_get_ohlc = mc.get_ohlc
+
+    def _get_ohlc_with_depth(keys):
+        res = orig_get_ohlc(keys).json()
+        for k, d in res["data"].items():
+            tsym = k.split(":", 1)[1]
+            lp = float(d["last_price"])
+            d["depth"] = {"bid": [{"price": lp}], "ask": [{"price": lp}]} if tsym.startswith("HAL") else {}
+        return MockResp(res)
+
+    mc.get_ohlc = _get_ohlc_with_depth
+    mc.get_ltp = _get_ohlc_with_depth
+
+    sim_now = [datetime(2026, 12, 28, 14, 40, tzinfo=IST)]
+    mgr = LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "s3_auto_state.json"),
+        now_fn=lambda: sim_now[0],
+        time_fn=lambda: sim_now[0].timestamp(),
+    )
+
+    import laxmi_strategy_engine as eng
+    candle_state = {"nifty_bull": True, "hal_bull": True}
+
+    def _fake_candles(m, exch, tok):
+        if int(tok) == 99901:
+            return _mk_ohlc_trend(candle_state["nifty_bull"], sim_now[0], base=25400.0, slope=10.0, spread=22.0)
+        if int(tok) in (60001, 60002):
+            return _mk_ohlc_trend(candle_state["hal_bull"], sim_now[0], base=3980.0, slope=10.0, spread=12.0)
+        return _mk_ohlc_trend(True, sim_now[0], base=3500.0, slope=8.0, spread=10.0)
+
+    monkeypatch.setattr(eng, "fetch_5m_candles", _fake_candles)
+
+    # Mock Chartink returning:
+    # - NIFTY (excluded index)
+    # - ABB (simulated as active in S1 -> duplicate guard rejects)
+    # - TCS (+1.5% but 1 DTE and no next-month rollover -> DTE guard rejects)
+    # - RELIANCE (+2.0%, 31 DTE, but hedge 75k > 65k cap -> hedge cap guard rejects)
+    # - HAL (if +7.5% skipped for overextension; if +1.8% and 1 DTE -> rolls to HAL27JANFUT + HAL27JAN4100PE & passes!)
+    scan_rows = [
+        {"nsecode": "NIFTY", "per_chg": 2.5},
+        {"nsecode": "ABB", "per_chg": 3.0},
+        {"nsecode": "RELIANCE", "per_chg": 2.0},
+        {"nsecode": "TCS", "per_chg": 1.5},
+        {"nsecode": "HAL", "per_chg": 1.8},
+    ]
+    monkeypatch.setattr(mgr.chartink, "fetch_screener_candidates", lambda url: list(scan_rows))
+
+    # Guard 1: Outside window (14:40 < 14:55) blocked unless forced
+    ok_early, msg_early = mgr.run_strategy_3_scan(force=False)
+    assert not ok_early and "Outside Strategy 3 Auto-BTST window" in msg_early
+
+    # Move inside Auto-BTST window (15:00)
+    sim_now[0] = datetime(2026, 12, 28, 15, 0, tzinfo=IST)
+
+    # Guard 2: Day loss guard (-12% > -10% max_day_loss_to_enter_pct) blocks fresh overnight entry
+    mgr.daily_realized_pnl = -24000.0
+    ok_dl, msg_dl = mgr.run_strategy_3_scan(force=False)
+    assert not ok_dl and "net day P&L" in msg_dl
+    mgr.daily_realized_pnl = 0.0
+
+    # Inject S1:ABB active -> ABB rejected by duplicate S1/S2 guard
+    mgr.positions["S1:ABB"] = {"id": "S1:ABB", "strategy": "S1", "symbol": "ABB", "capital_deployed": 25000.0, "realized_pnl": 0.0}
+
+    # Guard 3: Stock counter-trend 5m EMA blocks HAL when hal_bull=False
+    candle_state["hal_bull"] = False
+    ok_ct, msg_ct = mgr.run_strategy_3_scan(force=False)
+    assert not ok_ct and "HAL" in msg_ct
+    candle_state["hal_bull"] = True
+
+    # Guard 4: All guards pass -> picks HAL, automatically rolls near-expiry (1 DTE) to next month (HAL27JAN*)!
+    ok_auto, msg_auto = mgr.run_strategy_3_scan(force=False)
+    assert ok_auto is True, msg_auto
+    assert "S3:HAL" in mgr.positions
+    pos_hal = mgr.positions["S3:HAL"]
+    assert pos_hal["btst"] is True and pos_hal["auto_btst"] is True
+    assert pos_hal["future_leg"]["tradingsymbol"] == "HAL27JANFUT"
+    assert pos_hal["hedge_leg"]["tradingsymbol"] == "HAL27JAN4100PE"
+    assert mgr.s3_auto_entries_today == 1
+
+    # Guard 5: Second call same day blocked by max_open_positions / max_auto_entries_per_day = 1
+    ok_dup, msg_dup = mgr.run_strategy_3_scan(force=False)
+    assert not ok_dup and ("max open positions" in msg_dup or "daily limit" in msg_dup)
+
+    # Guard 6: At 15:15 EOD, S1:ABB closes while healthy S3:HAL carries overnight -> freed next day at 09:40!
+    sim_now[0] = datetime(2026, 12, 28, 15, 15, tzinfo=IST)
+    mgr.evaluate_once()
+    assert "S1:ABB" not in mgr.positions
+    assert "S3:HAL" in mgr.positions
+
+    # Verify weak carry filter: if a BTST loses worse than carry_only_if_mtm_above_pct (-5%) BEFORE 15:15 EOD, close at EOD
+    mgr.eod_done_today = False
+    prices["HAL27JANFUT"] = 3980.0  # -45 * 150 = -6,750 (~ -20% on 33,000 hedge cap < -5%)
+    mgr.evaluate_once()
+    assert "S3:HAL" not in mgr.positions
+
+
 
 
 

@@ -247,9 +247,9 @@ def print_help():
     print("  strategies / modes      - View enabled/disabled status of S1, S2, S3, S4")
     print("  enable <1|2|3|4|all>    - Enable one or multiple strategies simultaneously")
     print("  disable <1|2|3|4|all>   - Disable strategy new entries (keeps monitor active)")
-    print("  scan / scan4            - Run Strategy 1 or Strategy 4 afternoon scan now")
-    print("  long <SCRIP> [lots]     - Strategy 3: Buy ITM-1 Put + Buy Future")
-    print("  short <SCRIP> [lots]    - Strategy 3: Buy ITM-1 Call + Sell Future")
+    print("  scan / scan3 / scan4  - Run Strategy 1, S3 Auto-BTST, or Strategy 4 scan now")
+    print("  long <SCRIP> [lots] [btst|intra]  - Strategy 3: ITM-1 Put + Future (rotational + profit-lock, BTST 09:40)")
+    print("  short <SCRIP> [lots] [btst|intra] - Strategy 3: ITM-1 Call + Future (rotational + profit-lock, BTST 09:40)")
     print("  buy call <SCRIP> [lots] - Strategy 2: Buy ATM Call + 5m rotation")
     print("  buy put <SCRIP> [lots]  - Strategy 2: Buy ATM Put + 5m rotation")
     print("  sell <SCRIP>            - Close position(s) matching SCRIP")
@@ -283,7 +283,16 @@ def print_status(mgr: LaxmiStrategyManager):
         print("  No active positions.")
     else:
         for p in st["positions"]:
-            print(f"  [{p['id']}] Entered {p['entry_time']} | Realized: Rs.{p['realized_pnl']:+,.2f} | MTM: Rs.{p['unrealized_pnl']:+,.2f}")
+            btst_lbl = " [BTST]" if p.get("btst") else ""
+            lock_lbl = (
+                f" | Lock: {p['profit_lock_floor_pct']:+.2f}% (Peak {p.get('peak_profit_pct', 0.0):.2f}%)"
+                if p.get("profit_lock_floor_pct") is not None
+                else ""
+            )
+            print(
+                f"  [{p['id']}{btst_lbl}] Entered {p['entry_time']} | Realized: Rs.{p['realized_pnl']:+,.2f} | "
+                f"MTM: Rs.{p['unrealized_pnl']:+,.2f}{lock_lbl}"
+            )
             for leg_str in p["legs"]:
                 print(f"     -> {leg_str}")
     print("-" * 78 + "\n")
@@ -312,6 +321,9 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
             print(f">> [{'OK' if ok else 'ERROR'}] {msg}")
     elif cmd == "scan":
         ok, msg = mgr.run_strategy_1_scan(force=True)
+        print(f">> [{'OK' if ok else 'INFO'}] {msg}")
+    elif cmd == "scan3":
+        ok, msg = mgr.run_strategy_3_scan(force=True)
         print(f">> [{'OK' if ok else 'INFO'}] {msg}")
     elif cmd == "scan4":
         ok, msg = mgr.run_strategy_4_scan(force=True)
@@ -343,11 +355,20 @@ def _dispatch_single_command(raw: str, mgr: LaxmiStrategyManager) -> bool:
         print(f">> [{'MODE' if ok else 'ERROR'}] {msg}")
     elif cmd in ("long", "short"):
         if len(parts) < 2:
-            print(f">> Usage: {cmd} <SCRIP> [lots]")
+            print(f">> Usage: {cmd} <SCRIP> [lots] [btst|intra]")
         else:
             sym = parts[1]
-            lots = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
-            ok, msg = mgr.enter_hedge_position(sym, cmd.upper(), lots=lots)
+            lots = None
+            btst_override = None
+            for tok in parts[2:]:
+                tl = tok.lower()
+                if tl.isdigit() and lots is None:
+                    lots = int(tl)
+                elif tl in ("btst", "overnight", "carry"):
+                    btst_override = True
+                elif tl in ("intra", "intraday", "eod"):
+                    btst_override = False
+            ok, msg = mgr.enter_hedge_position(sym, cmd.upper(), lots=lots, btst=btst_override)
             print(f">> [{'SUCCESS' if ok else 'ERROR'}] {msg}")
     elif cmd == "buy":
         if len(parts) < 3:
