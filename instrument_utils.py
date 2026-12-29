@@ -199,20 +199,31 @@ class InstrumentCatalog:
                 if token:
                     self.by_token[token] = rec
                 if tsym:
-                    self.by_tradingsymbol[tsym.upper()] = rec
+                    prev = self.by_tradingsymbol.get(tsym.upper())
+                    # Prefer NFO over BFO when a tradingsymbol collides across exchanges
+                    if prev is None or not (prev.get("exchange") == "NFO" and exch == "BFO"):
+                        self.by_tradingsymbol[tsym.upper()] = rec
                 if itype == "XX":
                     self.futures_by_name.setdefault(name, []).append(rec)
                 else:
                     self.options_by_name.setdefault(name, []).append(rec)
 
-        # Backfill exact exchange tick sizes for NFO records using underlying NSE EQ tick size
+        # Prefer NFO exclusively whenever a symbol lists on both NFO and BFO
+        # (prevents BSE's 2-day-later BFO monthly expiry from hijacking expiries[1] / rollovers).
+        # Pure BFO indices (SENSEX, BANKEX, SENSEX50) have no NFO contracts and stay intact.
         for sym, recs in self.futures_by_name.items():
+            if any(r["exchange"] == "NFO" for r in recs):
+                recs = [r for r in recs if r["exchange"] == "NFO"]
+                self.futures_by_name[sym] = recs
             eq_tick = (self.eq_by_symbol.get(sym) or {}).get("tick_size")
             for rec in recs:
                 rec["tick_size"] = resolve_nfo_tick_size(sym, rec["instrument_type"], rec["tick_size"], eq_tick)
             recs.sort(key=lambda r: r["expiry_date"])
 
         for sym, recs in self.options_by_name.items():
+            if any(r["exchange"] == "NFO" for r in recs):
+                recs = [r for r in recs if r["exchange"] == "NFO"]
+                self.options_by_name[sym] = recs
             eq_tick = (self.eq_by_symbol.get(sym) or {}).get("tick_size")
             for rec in recs:
                 rec["tick_size"] = resolve_nfo_tick_size(sym, rec["instrument_type"], rec["tick_size"], eq_tick)

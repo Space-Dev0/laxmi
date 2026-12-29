@@ -4191,6 +4191,115 @@ def test_s3_option1_multi_slot_and_halt_on_intraday_sl(base_cfg, tmp_path, monke
     assert not ok2 and "halted" in msg2.lower()
 
 
+def test_nfo_preferred_over_bfo_for_dual_listed_stocks_and_rollovers(base_cfg, tmp_path, monkeypatch):
+    """Dual-listed stocks must never mix BFO expiries (e.g. 31Dec) into NFO expiries/rollovers, while SENSEX stays BFO."""
+    import copy
+    from datetime import date
+    import laxmi_strategy_engine as eng
+
+    csv_p = tmp_path / "inst_nfo_bfo.csv"
+    csv_p.write_text(
+        "\n".join([
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+            "100,100,POLICYBZR-EQ,POLICYBZR INDIA LTD,, , ,0.05,1,EQ,NSE,NSE",
+            # NFO Dec-29 & Jan-25
+            "201,201,POLICYBZR26DECFUT,POLICYBZR,,2026-12-29,0,0.05,700,XX,NFO,NFO",
+            "202,202,POLICYBZR27JANFUT,POLICYBZR,,2027-01-25,0,0.05,700,XX,NFO,NFO",
+            "301,301,POLICYBZR26DEC1260CE,POLICYBZR,,2026-12-29,1260,0.05,700,CE,NFO,NFO",
+            "302,302,POLICYBZR26DEC1280PE,POLICYBZR,,2026-12-29,1280,0.05,700,PE,NFO,NFO",
+            "303,303,POLICYBZR27JAN1260CE,POLICYBZR,,2027-01-25,1260,0.05,700,CE,NFO,NFO",
+            "304,304,POLICYBZR27JAN1280PE,POLICYBZR,,2027-01-25,1280,0.05,700,PE,NFO,NFO",
+            # BFO Dec-31 & Jan-28 with colliding tradingsymbol AFTER NFO rows
+            "401,401,POLICYBZR26DECFUT,POLICYBZR,,2026-12-31,0,0.05,700,XX,BFO,BFO",
+            "402,402,POLICYBZR27JANFUT,POLICYBZR,,2027-01-28,0,0.05,700,XX,BFO,BFO",
+            "501,501,POLICYBZR26DEC1260CE,POLICYBZR,,2026-12-31,1260,0.05,700,CE,BFO,BFO",
+            "502,502,POLICYBZR26DEC1280PE,POLICYBZR,,2026-12-31,1280,0.05,700,PE,BFO,BFO",
+            "503,503,POLICYBZR27JAN1260CE,POLICYBZR,,2027-01-28,1260,0.05,700,CE,BFO,BFO",
+            "504,504,POLICYBZR27JAN1280PE,POLICYBZR,,2027-01-28,1280,0.05,700,PE,BFO,BFO",
+            # Pure BFO index stays intact
+            "901,901,SENSEX26DECFUT,SENSEX,,2026-12-31,0,0.20,20,XX,BFO,BFO",
+            "902,902,SENSEX26DEC84000CE,SENSEX,,2026-12-31,84000,0.05,20,CE,BFO,BFO",
+        ]),
+        encoding="utf-8",
+    )
+
+    cat = InstrumentCatalog(str(csv_p), today=date(2026, 12, 28))
+    assert cat.get_option_expiries("POLICYBZR") == ["2026-12-29", "2027-01-25"]
+    assert all(r["exchange"] == "NFO" for r in cat.futures_by_name["POLICYBZR"])
+    assert all(r["exchange"] == "NFO" for r in cat.options_by_name["POLICYBZR"])
+    assert cat.get_by_tradingsymbol("POLICYBZR26DEC1260CE")["exchange"] == "NFO"
+    assert cat.get_by_tradingsymbol("POLICYBZR26DEC1260CE")["instrument_token"] == 301
+    # Pure BFO index unaffected
+    assert cat.get_current_month_future("SENSEX")["exchange"] == "BFO"
+    assert cat.get_option_expiries("SENSEX") == ["2026-12-31"]
+
+    # S1 rejection fallback jumps straight from NFO 2026-12-29 to NFO 2027-01-25 (never BFO 2026-12-31)
+    cfg = copy.deepcopy(base_cfg)
+    cfg["defaults"]["paper_trading"] = False
+    cfg["strategy_1_auto_call"].update({
+        "enabled": True,
+        "option_strike_order": ["ATM"],
+        "next_month_fallback_on_reject": True,
+        "lots_per_position": 1,
+        "max_capital_per_lot": 30000.0,
+        "max_capital_per_trade": 30000.0,
+        "require_rising_adx": False,
+        "adx_lot_scaling": False,
+        "max_entry_adx": 0.0,
+        "min_entry_atr_pct": 0.0,
+        "hedge_enabled": True,
+        "hedge_trigger_drop_pct": 11.5,
+        "nifty_regime_filter_enabled": False,
+    })
+    prices = {
+        "POLICYBZR-EQ": 1260.0,
+        "POLICYBZR26DECFUT": 1262.0,
+        "POLICYBZR27JANFUT": 1268.0,
+        "POLICYBZR26DEC1260CE": 10.0,
+        "POLICYBZR27JAN1260CE": 28.0,
+        "POLICYBZR27JAN1280PE": 30.0,
+    }
+    mc = FakeMConnect(prices=prices, candles=_trend_candles(1260.0, 2.0, 5.0))
+    order_attempts = []
+
+    def _reject_nfo_dec(**kw):
+        order_attempts.append((kw["exchange"], kw["tradingsymbol"]))
+        if kw["tradingsymbol"] == "POLICYBZR26DEC1260CE":
+            return False, "", 0.0, "RMS: physical settlement blocked"
+        return True, f"OID_{len(order_attempts)}", float(kw["price"]), "OK"
+
+    monkeypatch.setattr(eng, "place_strategy_order", _reject_nfo_dec)
+    mgr = eng.LaxmiStrategyManager(
+        mc,
+        cfg,
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "nfo_bfo_state.json"),
+        now_fn=lambda: datetime(2026, 12, 29, 10, 0, tzinfo=IST),
+    )
+    # Force catalog today to 2026-12-29 matching simulated clock
+    mgr.catalog = InstrumentCatalog(str(csv_p), today=date(2026, 12, 29))
+
+    fut = mgr.catalog.get_current_month_future("POLICYBZR")
+    ok, msg = mgr._enter_strategy_1_option("POLICYBZR", fut, "CE")
+    assert ok is True, msg
+    assert order_attempts == [
+        ("NFO", "POLICYBZR26DEC1260CE"),
+        ("NFO", "POLICYBZR27JAN1260CE"),
+    ]
+    pos = mgr.positions["S1:POLICYBZR"]
+    assert pos["main_leg"]["exchange"] == "NFO"
+    assert pos["main_leg"]["expiry"] == "2027-01-25"
+
+    # S3 Auto-BTST on 2026-12-28 (NFO Dec-29 = 1 DTE, BFO Dec-31 = 3 DTE) rolls to NFO Jan-25, never BFO Dec-31
+    mgr.catalog = InstrumentCatalog(str(csv_p), today=date(2026, 12, 28))
+    s3_fut, s3_hedge, _, s3_err = mgr._resolve_s3_contracts(
+        "POLICYBZR", "LONG", 1260.0, "2026-12-28", is_btst=True, min_dte_days=2, allow_next_month_roll=True
+    )
+    assert s3_err is None
+    assert s3_fut["exchange"] == "NFO" and s3_fut["expiry"] == "2027-01-25"
+    assert s3_hedge["exchange"] == "NFO" and s3_hedge["expiry"] == "2027-01-25"
+
+
 
 
 

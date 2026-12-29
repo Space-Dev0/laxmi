@@ -1231,11 +1231,13 @@ class LaxmiStrategyManager:
         ok, entry_px, msg = self._execute_leg_order(chosen_contract, "BUY", qty, order_tag)
         if not ok:
             fallback_next = bool(self.s1_cfg.get("next_month_fallback_on_reject", True))
-            if fallback_next and len(expiries) >= 2 and not self._live_broker_block_reason():
-                next_exp = expiries[1]
+            cur_exp = str(chosen_contract.get("expiry") or primary_exp or "")
+            later_month_exps = [e for e in expiries if e[:7] > cur_exp[:7]] if cur_exp else []
+            next_exp = later_month_exps[0] if later_month_exps else (expiries[1] if len(expiries) >= 2 else None)
+            if fallback_next and next_exp and next_exp != cur_exp and not self._live_broker_block_reason():
                 log.warning(
-                    f"[S1 {opt_type}] Current month {chosen_contract['tradingsymbol']} rejected ({msg}); "
-                    f"trying next month expiry {next_exp} for {sym}."
+                    f"[S1 {opt_type}] Current month {chosen_contract.get('exchange', 'NFO')}:{chosen_contract['tradingsymbol']} "
+                    f"({cur_exp}) rejected ({msg}); trying next month expiry {next_exp} for {sym}."
                 )
                 nc, nq, nmode, nlots = self._pick_s1_contract_for_expiry(
                     sym, opt_type, spot, strike_order, chosen_lots, rem_budget, per_lot_limit, autofit_budget, next_exp
@@ -1248,7 +1250,10 @@ class LaxmiStrategyManager:
                         chosen_contract, chosen_quote, chosen_mode, lots = nc, nq, nmode, nlots
                         lot_sz, qty, ok, entry_px, msg = nlot_sz, nqty, True, entry_px2, msg2
                     else:
-                        msg = f"{msg} | Next-month ({nc['tradingsymbol']}) rejected: {msg2}"
+                        msg = (
+                            f"{msg} | Next-month ({nc.get('exchange', 'NFO')}:{nc['tradingsymbol']} "
+                            f"{nc.get('expiry', next_exp)}) rejected: {msg2}"
+                        )
                 else:
                     msg = f"{msg} | Next-month ({next_exp}) unavailable/over budget"
             if not ok:
@@ -1277,7 +1282,7 @@ class LaxmiStrategyManager:
                 "entry_adx_atr": adx_metrics,
                 "adx_sizing_note": adx_note,
                 "main_leg": {
-                    "exchange": "NFO",
+                    "exchange": str(chosen_contract.get("exchange") or "NFO"),
                     "tradingsymbol": chosen_contract["tradingsymbol"],
                     "token": int(chosen_contract["instrument_token"]),
                     "tick_size": float(chosen_contract["tick_size"]),
@@ -2664,8 +2669,11 @@ class LaxmiStrategyManager:
                         ok, h_px, h_msg = self._execute_leg_order(h_contract, "BUY", h_qty, f"S1_OTM{otm_depth}_HEDGE")
                         if not ok and bool(self.s1_cfg.get("next_month_fallback_on_reject", True)) and not self._live_broker_block_reason():
                             exps_h = self.catalog.get_option_expiries(pos["symbol"])
-                            if len(exps_h) >= 2 and h_contract.get("expiry") == exps_h[0]:
-                                nh_contract = self.catalog.pick_option_contract(pos["symbol"], h_type, spot or main_leg["strike"], f"OTM{otm_depth}", expiry=exps_h[1])
+                            cur_h_exp = str(h_contract.get("expiry") or "")
+                            later_h_exps = [e for e in exps_h if e[:7] > cur_h_exp[:7]] if cur_h_exp else []
+                            next_h_exp = later_h_exps[0] if later_h_exps else (exps_h[1] if len(exps_h) >= 2 and cur_h_exp == exps_h[0] else None)
+                            if next_h_exp and next_h_exp != cur_h_exp:
+                                nh_contract = self.catalog.pick_option_contract(pos["symbol"], h_type, spot or main_leg["strike"], f"OTM{otm_depth}", expiry=next_h_exp)
                                 if nh_contract:
                                     nh_lot_sz, nh_qty = self._fit_hedge_qty(nh_contract, int(main_leg["qty"]), lot_size, rem_budget)
                                     if nh_qty > 0:
@@ -2680,7 +2688,7 @@ class LaxmiStrategyManager:
                             h_cap = round(h_px * h_qty, 2)
                             with self.lock:
                                 pos["hedge_leg"] = {
-                                    "exchange": "NFO",
+                                    "exchange": str(h_contract.get("exchange") or "NFO"),
                                     "tradingsymbol": h_contract["tradingsymbol"],
                                     "token": int(h_contract["instrument_token"]),
                                     "tick_size": float(h_contract["tick_size"]),
