@@ -63,7 +63,7 @@ chartink_auth:
 # - Leg-3 Book = 60%
 #
 # >> Scan Link List (Pick Fresh Top 3)
-# - Call = https://chartink.com/screener/oi-10052048
+# - Call = https://chartink.com/screener/rsi-2456745678457134
 # - Put = https://chartink.com/screener/adx-1234568202
 # ==============================================================================
 defaults:
@@ -160,11 +160,11 @@ defaults:
     snapshot_cache_start_time: "09:15"
     snapshot_cache_end_time: "15:30"
     call_links:                         # Activated when NIFTY 5m EMA(Close,5) > EMA(Close,25)
-      - "https://chartink.com/screener/oi-10052048"
+      - "https://chartink.com/screener/rsi-2456745678457134"
     put_links:                          # Activated when NIFTY 5m EMA(Close,5) < EMA(Close,25)
       - "https://chartink.com/screener/adx-1234568202"
     links:                              # Legacy fallback if call_links is omitted
-      - "https://chartink.com/screener/oi-10052048"
+      - "https://chartink.com/screener/rsi-2456745678457134"
 
 # ==============================================================================
 # STRATEGY 1: BOTH-SIDES S1 ALPHA (SMART NIFTY REGIME ON CE + MIRROR HEDGE)
