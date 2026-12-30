@@ -75,7 +75,7 @@ class LaxmiStrategyManager:
         self._now_fn = now_fn or (lambda: datetime.now(tz=IST))
         self._time_fn = time_fn or time.time
 
-        self.catalog = InstrumentCatalog(instrument_csv)
+        self.catalog = InstrumentCatalog(instrument_csv, today=self._now_fn().date())
         self.chartink = get_chartink_client(self.config)
 
         # Runtime flags
@@ -3327,7 +3327,7 @@ class LaxmiStrategyManager:
         with self.lock:
             self.mconnect = mconnect
             if instrument_csv:
-                self.catalog = InstrumentCatalog(instrument_csv)
+                self.catalog = InstrumentCatalog(instrument_csv, today=self._now_fn().date())
             self._candle_cache.clear()
             self.broker_auth_state = "CONNECTED"
             self.broker_auth_error = None
