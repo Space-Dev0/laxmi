@@ -1944,12 +1944,13 @@ def test_natural_s1_release_lets_s4_scale_up_to_4_lots(base_cfg, tmp_path, monke
 
     monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, f"OID_{kw['tradingsymbol']}", float(kw["price"]), "OK"))
     csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
-    # Add ABB equity/future/CE to the S4 CSV
+    # Add ABB equity/future/CE to the S4 CSV using a dynamic future expiry
+    abb_exp = (datetime.now(tz=IST).date() + timedelta(days=15)).strftime("%Y-%m-%d")
     with open(csv_path, "a", encoding="utf-8") as f:
         f.write(
-            "\n80001,80001,ABB,ABB-EQ,,2026-12-31,0,0.05,1,EQ,NSE,NSE"
-            "\n80002,80002,ABB26DECFUT,ABB,,2026-12-31,0,0.05,125,XX,NFO,NFO"
-            "\n80003,80003,ABB26DEC7400CE,ABB,,2026-12-31,7400,0.05,125,CE,NFO,NFO"
+            f"\n80001,80001,ABB,ABB-EQ,,{abb_exp},0,0.05,1,EQ,NSE,NSE"
+            f"\n80002,80002,ABB26DECFUT,ABB,,{abb_exp},0,0.05,125,XX,NFO,NFO"
+            f"\n80003,80003,ABB26DEC7400CE,ABB,,{abb_exp},7400,0.05,125,CE,NFO,NFO"
         )
 
     prices = {
@@ -2018,11 +2019,12 @@ def test_strategy_1_excludes_index_symbols_before_top_n(base_cfg, tmp_path, monk
     import laxmi_strategy_engine as eng
 
     csv_path = _make_s4_csv(tmp_path, nf_days=4, bn_days=15)
+    abb_exp = (datetime.now(tz=IST).date() + timedelta(days=15)).strftime("%Y-%m-%d")
     with open(csv_path, "a", encoding="utf-8") as f:
         f.write(
-            "\n80001,80001,ABB,ABB-EQ,,2026-12-31,0,0.05,1,EQ,NSE,NSE"
-            "\n80002,80002,ABB26DECFUT,ABB,,2026-12-31,0,0.05,125,XX,NFO,NFO"
-            "\n80003,80003,ABB26DEC7400CE,ABB,,2026-12-31,7400,0.05,125,CE,NFO,NFO"
+            f"\n80001,80001,ABB,ABB-EQ,,{abb_exp},0,0.05,1,EQ,NSE,NSE"
+            f"\n80002,80002,ABB26DECFUT,ABB,,{abb_exp},0,0.05,125,XX,NFO,NFO"
+            f"\n80003,80003,ABB26DEC7400CE,ABB,,{abb_exp},7400,0.05,125,CE,NFO,NFO"
         )
 
     prices = {
@@ -4298,6 +4300,42 @@ def test_nfo_preferred_over_bfo_for_dual_listed_stocks_and_rollovers(base_cfg, t
     assert s3_err is None
     assert s3_fut["exchange"] == "NFO" and s3_fut["expiry"] == "2027-01-25"
     assert s3_hedge["exchange"] == "NFO" and s3_hedge["expiry"] == "2027-01-25"
+
+
+def test_catalog_refreshes_expiry_on_ist_day_rollover(base_cfg, tmp_path):
+    """Ensure midnight IST day rollover refreshes InstrumentCatalog.today and drops newly expired contracts."""
+    from datetime import date
+
+    csv_p = tmp_path / "inst_rollover.csv"
+    csv_p.write_text(
+        "\n".join([
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange",
+            "13,13,ABB-EQ,ABB INDIA LTD,,,0,0.05,1,EQ,NSE,NSE",
+            "101,101,ABB26DECFUT,ABB,,2026-12-29,0,0.05,125,XX,NFO,NFO",
+            "102,102,ABB27JANFUT,ABB,,2027-01-25,0,0.05,125,XX,NFO,NFO",
+            "201,201,ABB26DEC7400CE,ABB,,2026-12-29,7400,0.05,125,CE,NFO,NFO",
+            "202,202,ABB27JAN7400CE,ABB,,2027-01-25,7400,0.05,125,CE,NFO,NFO",
+        ]),
+        encoding="utf-8",
+    )
+    sim_now = [datetime(2026, 12, 29, 15, 20, tzinfo=IST)]
+    mgr = LaxmiStrategyManager(
+        FakeMConnect({}),
+        base_cfg,
+        instrument_csv=str(csv_p),
+        state_file=str(tmp_path / "rollover_state.json"),
+        now_fn=lambda: sim_now[0],
+        time_fn=lambda: sim_now[0].timestamp(),
+    )
+    assert mgr.catalog.today == date(2026, 12, 29)
+    assert mgr.catalog.get_option_expiries("ABB") == ["2026-12-29", "2027-01-25"]
+
+    # Roll past midnight to 2026-12-30 -> catalog reloads and drops expired 2026-12-29 contracts
+    sim_now[0] = datetime(2026, 12, 30, 9, 15, tzinfo=IST)
+    mgr._rollover_ist_day_if_needed(sim_now[0])
+    assert mgr.catalog.today == date(2026, 12, 30)
+    assert mgr.catalog.get_option_expiries("ABB") == ["2027-01-25"]
+    assert mgr.catalog.get_current_month_future("ABB")["expiry"] == "2027-01-25"
 
 
 

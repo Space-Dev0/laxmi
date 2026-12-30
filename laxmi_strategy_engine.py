@@ -2228,6 +2228,10 @@ class LaxmiStrategyManager:
             self._auto_exit_failures.clear()
             self._auto_hedge_failures.clear()
             self.peak_capital_deployed = sum(float(p.get("capital_deployed") or 0.0) for p in self.positions.values())
+            if getattr(self.catalog, "today", None) != now.date() and hasattr(self.catalog, "reload"):
+                self.catalog.today = now.date()
+                self.catalog.reload()
+                log.info(f"[DAY ROLLOVER] Reloaded InstrumentCatalog for {now.date()}.")
             self._save_state()
 
     def notify_auth_required(self, reason: str = "mStock session expired; OTP required") -> None:
