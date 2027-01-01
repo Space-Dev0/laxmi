@@ -290,7 +290,7 @@ strategy_2_manual_option:
 # ==============================================================================
 # STRATEGY 3: HEDGE POSITION (AUTO/MANUAL BTST + ROTATION + PROFIT LOCK)
 # ==============================================================================
-# - Entry Mode         : AUTO_BTST (14:55-15:10 Chartink + NIFTY/Stock EMA + ADX/ATR guards)
+# - Entry Mode         : AUTO_BTST (15:00-15:10 Chartink + NIFTY/Stock EMA + ADX/ATR guards)
 #                        plus manual Long <SCRIP> [lots] [btst|intra] / Short <SCRIP> [lots] [btst|intra]
 # - Order Series       : Buy 1st Leg Option Hedge -> Wait 5s -> Trade 2nd Leg Future
 #     * Long <SCRIP>   : Buy ITM-1 Put (PE), then BUY Future
@@ -303,7 +303,7 @@ strategy_2_manual_option:
 # ==============================================================================
 strategy_3_hedge_position:
   enabled: true
-  entry_mode: "AUTO_BTST"               # AUTO_BTST (14:55-15:10 auto scan + manual long/short commands)
+  entry_mode: "AUTO_BTST"               # AUTO_BTST (15:00-15:10 auto scan + manual long/short commands)
   lots: 1                               # Defaults to defaults.quantity_with_hedge_lots (1 Lot)
   order_series:
     - "BUY_OPTION_HEDGE"
@@ -333,14 +333,14 @@ strategy_3_hedge_position:
     disable_max_hold_rule: true         # Bypass 60-min hold timer on carried BTST positions
     # Option-3 Auto-BTST Scanner & Safety Guards
     auto_enabled: true                  # Run automatic late-day Chartink BTST scan
-    auto_entry_start_time: "14:55"      # Wait until afternoon momentum settles
+    auto_entry_start_time: "15:00"      # Skip noisy 14:55 pre-close candle (enter 15:00-15:10)
     auto_entry_cutoff_time: "15:10"     # 5-min safety buffer before 15:15 EOD
     max_open_positions: 2               # Option-1: Hold up to 2 concurrent S3 BTST positions
     max_auto_entries_per_day: 3         # Option-1: Up to 3 entries/day (2 concurrent + 1 profit churn slot)
-    look_top_n: 8                       # Scan Top-8 %Change-sorted F&O candidates to fill 2 slots cleanly
+    look_top_n: 5                       # Focus on Top-5 %Change-sorted F&O leaders (cuts weak deep picks)
     halt_on_intraday_sl: true           # Option-1 Safety: Halt further S3 entries for today if any S3 hits SL
     sort_by_pct_change: true
-    nifty_regime_filter_enabled: true   # Align BTST side with NIFTY 5m EMA(5) vs EMA(20)
+    nifty_regime_filter_enabled: true   # Align BTST side with NIFTY 5m EMA(5) vs EMA(25)
     nifty_regime_symbol: "NIFTY"
     nifty_fast_ema_period: 5
     nifty_slow_ema_period: 25
@@ -357,13 +357,13 @@ strategy_3_hedge_position:
     skip_within_dte_days: 2             # Skip/roll contracts within <= 2 DTE of expiry
     auto_roll_near_expiry_next_month: true
     min_hedge_capital_per_trade: 20000.0 # Skip thin < Rs. 20k small-cap option traps (e.g. Rs. 11k DABUR)
-    max_hedge_capital_per_trade: 50000.0 # Cap per-trade option hedge cost (Rs. 50,000)
-    max_fut_to_hedge_leverage_ratio: 40.0 # Anti-gap guard: allow normal ITM-1 (25-35x), block > 40x lottos
+    max_hedge_capital_per_trade: 35000.0 # Cap per-trade option hedge cost (Rs. 35,000)
+    max_fut_to_hedge_leverage_ratio: 35.0 # Anti-gap guard: allow normal ITM-1 (25-35x), block > 35x lottos
     min_nifty_day_move_pct: 0.0         # Rely on 5m EMA(5/20) reversal without blocking KFINTECH-style turnarounds
     friday_min_nifty_move_pct: 0.0      # Optional Friday theta day-move floor (0.0 = use EMA5/20)
     avoid_duplicate_s1_s2_symbol: true  # Skip symbols already active in S1 or S2
     max_day_loss_to_enter_pct: 10.0     # Block new overnight auto risk if net day loss <= -10%
-    carry_only_if_mtm_above_pct: -8.0   # Carry down to -8% with Rs. 20k+ ticket (keeps setups like APARINDS)
+    carry_only_if_mtm_above_pct: -5.0   # Cut weak -5%..-8% setups before overnight gap
     allow_0940_trail_extension_above_pct: 0.0  # 0.0 = strict 09:40 T+1 exit so 100% margin is free for S1
     trail_extension_min_s1_free_budget: 150000.0
     trail_extension_max_exit_time: "10:00"

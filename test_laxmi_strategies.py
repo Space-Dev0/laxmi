@@ -1671,20 +1671,20 @@ def test_strategy4_multi_index_max2_open_3lot_trailing_and_bypass_ema_after_l1(b
     assert live_s3["btst"]["max_overnight_days"] == 1
     assert live_s3["btst"]["disable_max_hold_rule"] is True
     assert live_s3["btst"]["auto_enabled"] is True
-    assert live_s3["btst"]["auto_entry_start_time"] == "14:55"
+    assert live_s3["btst"]["auto_entry_start_time"] == "15:00"
     assert live_s3["btst"]["auto_entry_cutoff_time"] == "15:10"
     assert live_s3["btst"]["max_open_positions"] == 2
     assert live_s3["btst"]["max_auto_entries_per_day"] == 3
-    assert live_s3["btst"]["look_top_n"] == 8
+    assert live_s3["btst"]["look_top_n"] == 5
     assert live_s3["btst"]["halt_on_intraday_sl"] is True
     assert live_s3["btst"]["skip_within_dte_days"] == 2
     assert live_s3["btst"]["max_pct_change"] == 6.5
     assert live_s3["btst"]["min_hedge_capital_per_trade"] == 20000.0
-    assert live_s3["btst"]["max_hedge_capital_per_trade"] == 50000.0
-    assert live_s3["btst"]["max_fut_to_hedge_leverage_ratio"] == 40.0
+    assert live_s3["btst"]["max_hedge_capital_per_trade"] == 35000.0
+    assert live_s3["btst"]["max_fut_to_hedge_leverage_ratio"] == 35.0
     assert live_s3["btst"]["min_nifty_day_move_pct"] == 0.0
     assert live_s3["btst"]["friday_min_nifty_move_pct"] == 0.0
-    assert live_s3["btst"]["carry_only_if_mtm_above_pct"] == -8.0
+    assert live_s3["btst"]["carry_only_if_mtm_above_pct"] == -5.0
     assert live_s3["btst"]["allow_0940_trail_extension_above_pct"] == 0.0
     assert live_s3["btst"]["trail_extension_min_s1_free_budget"] == 150000.0
     assert live_s3["btst"]["trail_extension_max_exit_time"] == "10:00"
