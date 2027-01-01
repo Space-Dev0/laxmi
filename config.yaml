@@ -94,6 +94,7 @@ defaults:
   min_hold_continue_profit_pct: 0.0
   max_ask_bid_diff_pct: 2.0             # Max ASK & BID difference: 2.0%
   max_ltp_age_seconds: 100              # Max LTP Age: 100 seconds
+  broker_reconcile_interval_seconds: 300 # Read-only broker net-position reconciliation interval (~5m)
   order_series:                         # Order Series: Buy Call/Put then Buy/Sell Future
     - "BUY_OPTION_HEDGE"
     - "TRADE_FUTURE"
@@ -238,6 +239,15 @@ strategy_1_auto_call:
   lot_scale_nifty_adx: 28.0
   lot_scale_nifty_atr_pct: 0.14
   lot_scale_min_nifty_adx: 20.0         # Downgrade to 2 lots when NIFTY 5m ADX(14) < 20 (choppy market)
+  atp_lot_scaling: true                 # Scale lots by option ATP proximity (3L <= +10%, 2L > +10%)
+  atp_scale_max_ext_pct: 10.0
+  atp_scale_near_lots: 3
+  atp_scale_extended_lots: 2
+  profit_lock:                          # S1-only fixed Rs profit lock (replaces % lock on S1; S4 keeps defaults.profit_lock)
+    enabled: true
+    mode: "FIXED_RS"
+    trigger_rs: 2000.0
+    lock_floor_rs: 500.0
   hedge_enabled: true
   hedge_trigger_basis: "OPTION_PREMIUM_DROP"  # Activate OTM-1 mirror hedge on 11.5% loss of ANY side (CE or PE)
   hedge_trigger_drop_pct: 11.5
@@ -333,7 +343,7 @@ strategy_3_hedge_position:
     nifty_regime_filter_enabled: true   # Align BTST side with NIFTY 5m EMA(5) vs EMA(20)
     nifty_regime_symbol: "NIFTY"
     nifty_fast_ema_period: 5
-    nifty_slow_ema_period: 20
+    nifty_slow_ema_period: 25
     nifty_bearish_buffer_pct: 0.05
     allow_short_btst: true              # Allow SHORT BTST (ITM-1 CE + Sell Fut) when NIFTY bearish
     require_stock_ema_alignment: true   # Stock 5m EMA(5) vs EMA(20) must confirm LONG/SHORT

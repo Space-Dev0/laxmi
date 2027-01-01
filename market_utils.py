@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 import pandas as pd
 
@@ -36,6 +36,43 @@ def round_to_tick(price: float, tick_size: float = 0.05) -> float:
     if res < d_tick:
         res = d_tick
     return float(round(res, 2))
+
+
+def round_down_to_tick(price: float, tick_size: float = 0.05) -> float:
+    """Round price down to the contract's exact tick_size (conservative floor for marketable SELLs)."""
+    tick_val = float(tick_size) if tick_size and float(tick_size) > 0 else 0.05
+    d_tick = Decimal(str(tick_val))
+    d_price = Decimal(str(round(float(price), 6)))
+    steps = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+    res = steps * d_tick
+    if res < d_tick:
+        res = d_tick
+    return float(round(res, 2))
+
+
+def extract_option_atp(tick: dict | None) -> float:
+    """Extract Average Traded Price (ATP / VWAP) from broker quote/ticker payload if available."""
+    if not isinstance(tick, dict):
+        return 0.0
+    for key in ("average_price", "average_traded_price", "avg_price", "atp", "ATP"):
+        val = tick.get(key)
+        try:
+            fval = float(val or 0.0)
+            if fval > 0:
+                return fval
+        except (TypeError, ValueError):
+            continue
+    ohlc = tick.get("ohlc")
+    if isinstance(ohlc, dict):
+        for key in ("average_price", "avg_price", "atp"):
+            val = ohlc.get(key)
+            try:
+                fval = float(val or 0.0)
+                if fval > 0:
+                    return fval
+            except (TypeError, ValueError):
+                continue
+    return 0.0
 
 
 def parse_tick_timestamp(ts_str: str | None) -> float | None:
@@ -99,7 +136,10 @@ def extract_execution_price(
     fallback_buffer_pct: float = 0.005,
 ) -> float:
     """
-    Determine limit price per defaults (BEST_BID, or MARKETABLE_IOC crossing spread).
+    Determine limit price for entry/exit execution:
+      - BUY + BEST_BID        : best_bid (passive entry bid when available)
+      - BUY + MARKETABLE_IOC  : best_ask * (1 + buffer) (cross spread with cushion)
+      - SELL (any mode)       : best_bid * (1 - buffer) rounded down to tick (never passive best_ask under IOC)
     """
     ltp = float(tick.get("last_price") or 0.0)
     depth = tick.get("depth") if isinstance(tick.get("depth"), dict) else {}
@@ -110,19 +150,19 @@ def extract_execution_price(
 
     side = side.upper()
     mode = str(order_price_type).upper()
-    if mode == "BEST_BID":
-        if side == "BUY" and best_bid > 0:
-            return round_to_tick(best_bid, tick_size)
-        if side == "SELL" and best_ask > 0:
-            return round_to_tick(best_ask, tick_size)
-    elif mode == "MARKETABLE_IOC":
-        if side == "BUY" and best_ask > 0:
-            return round_to_tick(best_ask, tick_size)
-        if side == "SELL" and best_bid > 0:
-            return round_to_tick(best_bid, tick_size)
+    buf = max(0.0, float(fallback_buffer_pct or 0.0))
 
-    mult = (1.0 + fallback_buffer_pct) if side == "BUY" else (1.0 - fallback_buffer_pct)
-    return round_to_tick(ltp * mult, tick_size)
+    if side == "SELL":
+        base_px = best_bid if best_bid > 0 else ltp
+        return round_down_to_tick(base_px * (1.0 - buf), tick_size)
+
+    if mode == "BEST_BID" and best_bid > 0:
+        return round_to_tick(best_bid, tick_size)
+    if mode == "MARKETABLE_IOC":
+        base_px = best_ask if best_ask > 0 else ltp
+        return round_to_tick(base_px * (1.0 + buf), tick_size)
+
+    return round_to_tick(ltp * (1.0 + buf), tick_size)
 
 
 def fetch_rest_quote(mconnect, exchange: str, tradingsymbol: str) -> dict | None:
@@ -612,21 +652,25 @@ def evaluate_30m_base_breakout(
     }
 
 
-def verify_order_fill(
+def verify_order_fill_detail(
     mconnect,
     order_id: str,
     fallback_price: float,
     expected_qty: int,
-) -> tuple[bool, float, str]:
+) -> tuple[int, float, str, bool]:
     """
-    Poll order_book briefly for live IOC orders to verify fill status and actual average_price.
-    Returns (filled_ok, actual_fill_price, status_message).
+    Poll order_book briefly for live orders to capture exact filled_quantity & average_price,
+    safely handling partial IOC fills even when broker marks remaining qty CANCELLED.
+    Returns (filled_qty, actual_fill_price, status_message, is_terminal).
     """
+    exp_q = max(0, int(expected_qty))
     if not hasattr(mconnect, "get_order_book"):
-        return True, float(fallback_price), "Assumed filled (no order_book)"
+        return exp_q, float(fallback_price), "Assumed filled (no order_book)", True
     if not order_id:
-        return False, 0.0, "Order failed: missing order_id from broker response"
+        return 0, 0.0, "Order failed: missing order_id from broker response", True
 
+    last_filled = 0
+    last_avg = 0.0
     for delay in (0.15, 0.30, 0.50):
         time.sleep(delay)
         try:
@@ -639,14 +683,41 @@ def verify_order_fill(
                 st = str(ord_row.get("status", "")).upper()
                 filled_qty = int(float(ord_row.get("filled_quantity") or 0))
                 avg_px = float(ord_row.get("average_price") or 0.0)
-                if st in ("COMPLETE", "FILLED", "TRADED") or filled_qty >= expected_qty:
-                    return True, (avg_px if avg_px > 0 else float(fallback_price)), st
+                if filled_qty > last_filled:
+                    last_filled = filled_qty
+                if avg_px > 0:
+                    last_avg = avg_px
+                if st in ("COMPLETE", "FILLED", "TRADED") or (exp_q > 0 and filled_qty >= exp_q):
+                    return (
+                        filled_qty if filled_qty > 0 else exp_q,
+                        avg_px if avg_px > 0 else float(fallback_price),
+                        st or "COMPLETE",
+                        True,
+                    )
                 if st in ("CANCELLED", "REJECTED"):
                     msg = str(ord_row.get("status_message") or st)
-                    return False, 0.0, f"{st}: {msg}"
+                    if filled_qty > 0:
+                        return filled_qty, (avg_px if avg_px > 0 else float(fallback_price)), f"PARTIAL_FILLED:{filled_qty}:{msg}", True
+                    return 0, 0.0, f"{st}: {msg}", True
         except Exception as e:
             log.debug(f"verify_order_fill check error for {order_id}: {e}")
-    return True, float(fallback_price), "PENDING_ASSUMED_SENT"
+    if last_filled > 0 and last_filled < exp_q:
+        return last_filled, (last_avg if last_avg > 0 else float(fallback_price)), f"PARTIAL_FILLED:{last_filled}:PENDING", False
+    return exp_q, (last_avg if last_avg > 0 else float(fallback_price)), "PENDING_ASSUMED_SENT", False
+
+
+def verify_order_fill(
+    mconnect,
+    order_id: str,
+    fallback_price: float,
+    expected_qty: int,
+) -> tuple[bool, float, str]:
+    """
+    Backward-compatible wrapper returning (filled_ok, actual_fill_price, status_message).
+    Partial fills return filled_ok=True with status_message prefixed 'PARTIAL_FILLED:<qty>:'.
+    """
+    filled_qty, avg_px, st_msg, _ = verify_order_fill_detail(mconnect, order_id, fallback_price, expected_qty)
+    return filled_qty > 0, avg_px, st_msg
 
 
 def place_strategy_order(

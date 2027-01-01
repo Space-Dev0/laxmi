@@ -24,6 +24,7 @@ from market_utils import (
     evaluate_ema_regime,
     extract_execution_price,
     extract_latest_adx_atr,
+    extract_option_atp,
     fetch_5m_candles,
     fetch_rest_quote,
     place_strategy_order,
@@ -158,6 +159,11 @@ class LaxmiStrategyManager:
         self._scan_in_flight: bool = False
         self._auto_exit_failures: dict[str, dict] = {}
         self._auto_hedge_failures: dict[str, dict] = {}
+        self.reconcile_interval_seconds: float = max(
+            30.0, float(self.defaults.get("broker_reconcile_interval_seconds", 300.0))
+        )
+        self._last_reconcile_ts: float = 0.0
+        self.last_reconciliation: dict = {}
         self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._load_state()
@@ -527,18 +533,29 @@ class LaxmiStrategyManager:
                 return True, "cooldown active"
             return False, ""
 
-    def _record_auto_failure(self, store: dict[str, dict], pos_id: str, action_label: str, err: str) -> None:
+    def _record_auto_failure(
+        self,
+        store: dict[str, dict],
+        pos_id: str,
+        action_label: str,
+        err: str,
+        is_exit: bool | None = None,
+    ) -> None:
         err_l = str(err or "").lower()
         is_hard_rms = any(
             k in err_l
             for k in ("fund limit insufficient", "insufficient", "margin", "rms:", "order rejected", "session expired")
         )
+        urgent_exit = (action_label in ("exit", "partial_close")) if is_exit is None else bool(is_exit)
+        # Keep halting repeated hard RMS rejections (avoids infinite retry storm),
+        # but NEVER permanently halt urgent exits on transient unfilled/IOC/timeout errors.
+        never_halt = urgent_exit and not is_hard_rms
         max_attempts = 2 if is_hard_rms else 3
         with self.lock:
             rec = store.get(pos_id) or {"count": 0, "next_ts": 0.0, "blocked": False, "last_error": ""}
             count = int(rec.get("count", 0)) + 1
-            blocked = count >= max_attempts
-            cooldown = 30.0 * count
+            blocked = (not never_halt) and (count >= max_attempts)
+            cooldown = min(30.0, 10.0 * count) if never_halt else (30.0 * count)
             store[pos_id] = {
                 "count": count,
                 "next_ts": self._time_fn() + cooldown,
@@ -554,9 +571,16 @@ class LaxmiStrategyManager:
             self._push_sse_payload("order.halted", {"pos_id": pos_id, "action": action_label, "reason": msg}, persist=True)
         else:
             log.warning(
-                f"[ORDER GUARD] Automated {action_label} for {pos_id} failed ({count}/{max_attempts}: {err}); "
-                f"cooling down {cooldown:.0f}s."
+                f"[ORDER GUARD] Automated {action_label} for {pos_id} failed "
+                f"(attempt {count}{'' if never_halt else f'/{max_attempts}'}: {err}); "
+                f"retrying after {cooldown:.0f}s."
             )
+            if urgent_exit:
+                self._push_sse_payload(
+                    "order.exit_retry",
+                    {"pos_id": pos_id, "action": action_label, "attempt": count, "cooldown_sec": cooldown, "reason": str(err)[:220]},
+                    persist=True,
+                )
 
     def _clear_auto_failures(self, pos_id: str) -> None:
         with self.lock:
@@ -693,6 +717,7 @@ class LaxmiStrategyManager:
         qty: int,
         tag: str,
         emit_marker: bool = True,
+        is_exit: bool = False,
     ) -> tuple[bool, float, str]:
         exch = contract["exchange"]
         tsym = contract["tradingsymbol"]
@@ -708,13 +733,21 @@ class LaxmiStrategyManager:
         if not tick:
             return False, 0.0, f"Quote guard blocked {tsym}: {src}"
 
-        # Attempt 1: configured price mode (BEST_BID); Attempt 2: MARKETABLE_IOC sweep within spread limit
-        mkt_buf = min(max(self.max_spread_pct / 100.0, 0.005), 0.02)
-        attempts = [(self.order_price_type, 0.005)]
-        if str(self.order_price_type).upper() == "BEST_BID":
-            attempts.append(("MARKETABLE_IOC", mkt_buf))
+        # Urgent exits use escalating IOC -> wider IOC -> DAY marketable-limit ladder;
+        # normal entries keep configured mode then MARKETABLE_IOC fallback.
+        if is_exit:
+            attempts = [
+                ("MARKETABLE_IOC", "IOC", 0.005),
+                ("MARKETABLE_IOC", "IOC", 0.015),
+                ("MARKETABLE_IOC", "DAY", 0.025),
+            ]
+        else:
+            mkt_buf = min(max(self.max_spread_pct / 100.0, 0.005), 0.02)
+            attempts = [(self.order_price_type, self.order_validity, 0.005)]
+            if str(self.order_price_type).upper() == "BEST_BID":
+                attempts.append(("MARKETABLE_IOC", self.order_validity, mkt_buf))
 
-        def _submit(t_step: float, pmode: str, buf_pct: float):
+        def _submit(t_step: float, pmode: str, val_mode: str, buf_pct: float, ord_qty: int):
             px = extract_execution_price(
                 tick=tick,
                 side=side,
@@ -727,52 +760,84 @@ class LaxmiStrategyManager:
                 tradingsymbol=tsym,
                 exchange=exch,
                 transaction_type=side,
-                quantity=qty,
+                quantity=ord_qty,
                 price=px,
                 product_type=self.product_type,
                 order_type=self.order_type,
-                validity=self.order_validity,
+                validity=val_mode,
                 tag=tag,
                 paper_trading=self.paper_trading,
             )
 
+        remaining_qty = int(qty)
+        total_filled = 0
+        filled_value = 0.0
+        last_oid = ""
         last_msg = ""
-        for idx, (pmode, buf_pct) in enumerate(attempts):
+
+        for idx, (pmode, val_mode, buf_pct) in enumerate(attempts):
+            if remaining_qty <= 0:
+                break
             if idx > 0:
                 tick, _ = self._get_live_quote(exch, tsym, token)
                 if not tick:
                     break
-            ok, oid, fill_px, msg = _submit(tick_sz, pmode, buf_pct)
+            ok, oid, fill_px, msg = _submit(tick_sz, pmode, val_mode, buf_pct, remaining_qty)
             if not ok and "multiple of" in msg.lower():
                 m_tick = re.search(r"multiple of\s+([0-9]+(?:\.[0-9]+)?)", msg, re.I)
                 if m_tick:
                     tick_sz = float(m_tick.group(1))
-                    ok, oid, fill_px, msg = _submit(tick_sz, pmode, buf_pct)
+                    ok, oid, fill_px, msg = _submit(tick_sz, pmode, val_mode, buf_pct, remaining_qty)
             last_msg = msg
+            if oid:
+                last_oid = str(oid)
             if ok:
-                with self.lock:
-                    now_iso = self._now_fn().isoformat()
-                    self.recent_orders_log.insert(0, {
-                        "id": str(oid or f"ord-{int(self._time_fn() * 1000)}"),
-                        "symbolName": tsym,
-                        "side": side,
-                        "type": self.order_type,
-                        "quantity": int(qty),
-                        "price": float(fill_px),
-                        "status": "FILLED",
-                        "filledQuantity": int(qty),
-                        "avgFillPrice": float(fill_px),
-                        "comment": tag,
-                        "createdAt": now_iso,
-                        "updatedAt": now_iso,
-                    })
-                    self.recent_orders_log = self.recent_orders_log[:100]
-                if emit_marker:
-                    self._record_trade_marker(tsym, side, int(qty), float(fill_px), tag, order_id=str(oid or ""))
-                self._subscribe_tokens([token])
-                return True, fill_px, msg
-            if "ioc unfilled" not in msg.lower():
+                m_part = re.search(r"PARTIAL_FILLED:(\d+):", msg)
+                if m_part:
+                    fqty = min(remaining_qty, max(0, int(m_part.group(1))))
+                    total_filled += fqty
+                    filled_value += float(fill_px) * fqty
+                    remaining_qty -= fqty
+                    log.warning(
+                        f"[PARTIAL FILL] {side} {tsym}: filled {fqty}, total={total_filled}/{qty}, remaining={remaining_qty} ({val_mode}/{pmode})"
+                    )
+                    if remaining_qty > 0:
+                        continue
+                else:
+                    total_filled += remaining_qty
+                    filled_value += float(fill_px) * remaining_qty
+                    remaining_qty = 0
                 break
+            if "ioc unfilled" not in msg.lower() and "cancelled" not in msg.lower():
+                break
+
+        if total_filled > 0 and remaining_qty == 0:
+            avg_fill_px = round(filled_value / total_filled, 2)
+            with self.lock:
+                now_iso = self._now_fn().isoformat()
+                self.recent_orders_log.insert(0, {
+                    "id": str(last_oid or f"ord-{int(self._time_fn() * 1000)}"),
+                    "symbolName": tsym,
+                    "side": side,
+                    "type": self.order_type,
+                    "quantity": int(total_filled),
+                    "price": float(avg_fill_px),
+                    "status": "FILLED",
+                    "filledQuantity": int(total_filled),
+                    "avgFillPrice": float(avg_fill_px),
+                    "comment": tag,
+                    "createdAt": now_iso,
+                    "updatedAt": now_iso,
+                })
+                self.recent_orders_log = self.recent_orders_log[:100]
+            if emit_marker:
+                self._record_trade_marker(tsym, side, int(total_filled), float(avg_fill_px), tag, order_id=last_oid)
+            self._subscribe_tokens([token])
+            return True, avg_fill_px, last_msg
+
+        if total_filled > 0:
+            avg_fill_px = round(filled_value / total_filled, 2)
+            return False, avg_fill_px, f"PARTIAL_FILLED:{total_filled}:{remaining_qty}:{last_msg}"
         return False, 0.0, last_msg
 
     def _partial_close_leg(self, leg: dict, close_qty: int, reason: str, tag: str) -> tuple[bool, float, float, str]:
@@ -786,8 +851,17 @@ class LaxmiStrategyManager:
             "instrument_token": leg["token"],
             "tick_size": leg.get("tick_size", 0.05),
         }
-        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(close_qty), tag, emit_marker=False)
+        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(close_qty), tag, emit_marker=False, is_exit=True)
         if not ok:
+            m_part = re.match(r"PARTIAL_FILLED:(\d+):(\d+):", msg)
+            if m_part:
+                fqty = int(m_part.group(1))
+                pnl = (exit_px - leg["entry_price"]) * fqty if leg["side"] == "BUY" else (leg["entry_price"] - exit_px) * fqty
+                with self.lock:
+                    leg["qty"] = max(0, int(leg["qty"]) - fqty)
+                    self._save_state()
+                self._record_trade_marker(leg["tradingsymbol"], close_side, fqty, float(exit_px), tag, realized_pnl=pnl)
+                return False, exit_px, round(pnl, 2), msg
             return False, 0.0, 0.0, msg
         if leg["side"] == "BUY":
             pnl = (exit_px - leg["entry_price"]) * int(close_qty)
@@ -820,14 +894,24 @@ class LaxmiStrategyManager:
             "instrument_token": leg["token"],
             "tick_size": leg.get("tick_size", 0.05),
         }
-        ok, exit_px, msg = self._execute_leg_order(contract, close_side, int(leg["qty"]), tag, emit_marker=False)
+        orig_qty = int(leg["qty"])
+        ok, exit_px, msg = self._execute_leg_order(contract, close_side, orig_qty, tag, emit_marker=False, is_exit=True)
         if not ok:
+            m_part = re.match(r"PARTIAL_FILLED:(\d+):(\d+):", msg)
+            if m_part:
+                fqty = int(m_part.group(1))
+                pnl = (exit_px - leg["entry_price"]) * fqty if leg["side"] == "BUY" else (leg["entry_price"] - exit_px) * fqty
+                with self.lock:
+                    leg["qty"] = max(0, int(leg["qty"]) - fqty)
+                    self._save_state()
+                self._record_trade_marker(leg["tradingsymbol"], close_side, fqty, float(exit_px), tag, realized_pnl=pnl)
+                return False, exit_px, round(pnl, 2), msg
             return False, 0.0, 0.0, msg
         if leg["side"] == "BUY":
-            pnl = (exit_px - leg["entry_price"]) * int(leg["qty"])
+            pnl = (exit_px - leg["entry_price"]) * orig_qty
         else:
-            pnl = (leg["entry_price"] - exit_px) * int(leg["qty"])
-        self._record_trade_marker(leg["tradingsymbol"], close_side, int(leg["qty"]), float(exit_px), tag, realized_pnl=pnl)
+            pnl = (leg["entry_price"] - exit_px) * orig_qty
+        self._record_trade_marker(leg["tradingsymbol"], close_side, orig_qty, float(exit_px), tag, realized_pnl=pnl)
         with self.lock:
             now_iso = self._now_fn().isoformat()
             self.closed_trades_log.insert(0, {
@@ -1140,6 +1224,26 @@ class LaxmiStrategyManager:
             px = extract_execution_price(q, "BUY", self.order_price_type, float(c["tick_size"]))
             unit_cap = px * int(c["lot_size"])
             lots_use = lots
+
+            # Optional ATP option scaler (e.g., 3 lots when <= +10% of option ATP, 2 lots when > +10%)
+            if bool(self.s1_cfg.get("atp_lot_scaling", False)) and px > 0:
+                opt_atp = extract_option_atp(q)
+                if opt_atp > 0:
+                    atp_ext_pct = ((px - opt_atp) / opt_atp) * 100.0
+                    max_ext = float(self.s1_cfg.get("atp_scale_max_ext_pct", 10.0))
+                    near_lots = max(1, int(self.s1_cfg.get("atp_scale_near_lots", 3)))
+                    ext_lots = max(1, int(self.s1_cfg.get("atp_scale_extended_lots", 2)))
+                    lots_use = near_lots if atp_ext_pct <= max_ext else ext_lots
+                    lots_cap_raw = self.s1_cfg.get("max_lots_per_position")
+                    if lots_cap_raw is None:
+                        lots_cap_raw = self.defaults.get("max_lots_per_position")
+                    if lots_cap_raw is not None and int(lots_cap_raw) > 0:
+                        lots_use = min(lots_use, int(lots_cap_raw))
+                    log.info(
+                        f"[S1 {opt_type}] ATP scaler {sym} ({c['tradingsymbol']}): "
+                        f"px={px:.2f} vs ATP={opt_atp:.2f} ({atp_ext_pct:+.1f}%) -> {lots_use}L"
+                    )
+
             if rem_budget is not None and (unit_cap * lots_use) > rem_budget:
                 lots_use = int(rem_budget // unit_cap) if (autofit_budget and unit_cap > 0) else 0
             if lots_use < 1:
@@ -1149,7 +1253,8 @@ class LaxmiStrategyManager:
                 if lots_use < lots:
                     log.info(
                         f"[S1 {opt_type}] Autofit {sym} ({c.get('expiry')}): {lots}L -> {lots_use}L "
-                        f"to fit free capital Rs.{rem_budget:,.0f}"
+                        f"to fit free capital Rs.{rem_budget:,.0f}" if rem_budget is not None else
+                        f"[S1 {opt_type}] Lot scale {sym} ({c.get('expiry')}): {lots}L -> {lots_use}L"
                     )
                 return c, q, smode, lots_use
         return None, None, None, lots
@@ -2150,6 +2255,11 @@ class LaxmiStrategyManager:
                     with self.lock:
                         pos[key] = None
                 else:
+                    if str(msg).startswith("PARTIAL_FILLED:"):
+                        total_closed_pnl += leg_pnl
+                        with self.lock:
+                            if pos.get("strategy") in ("S1", "S4"):
+                                pos["realized_pnl"] = float(pos.get("realized_pnl", 0.0)) + leg_pnl
                     log.error(f"Failed closing {leg['tradingsymbol']}: {msg}")
                     failed_legs.append(f"{leg['tradingsymbol']} ({msg})")
 
@@ -2251,6 +2361,11 @@ class LaxmiStrategyManager:
 
         # Refresh all open position MTM quotes OUTSIDE self.lock (parallelized for REST fallback)
         mtms = self._refresh_all_positions_mtm()
+
+        # Periodic read-only broker position reconciliation (~5m default)
+        if not self.paper_trading and self.reconcile_interval_seconds > 0:
+            if (self._time_fn() - self._last_reconcile_ts) >= self.reconcile_interval_seconds:
+                self.reconcile_broker_positions()
 
         # When paused, keep MTM fresh for dashboards/charts but halt ALL automated entries, exits, hedges, and rotations
         if self.paused:
@@ -2478,7 +2593,51 @@ class LaxmiStrategyManager:
         return [(20.0, 1.05), (40.0, 1.10), (50.0, None)]
 
     def _update_and_check_profit_lock(self, pos: dict) -> bool:
-        """Ratchet runner_sl_price on +12% BE and +15%+ peak-keep trail, exiting immediately if breached."""
+        """
+        Ratchet profit lock stop and exit immediately if breached:
+          - S1-only FIXED_RS mode (when strategy_1_auto_call.profit_lock.mode == 'FIXED_RS'):
+            triggers at trigger_rs (e.g. Rs. 2,000 combined net P&L) and locks lock_floor_rs (e.g. Rs. 500).
+          - Default / S4 percentage mode (defaults.profit_lock):
+            ratchets runner_sl_price on +12% BE and +15%+ peak-keep trail.
+        """
+        s1_pl = (self.s1_cfg.get("profit_lock") or {}) if str(pos.get("strategy") or "").upper() == "S1" else {}
+        if bool(s1_pl.get("enabled", False)) and str(s1_pl.get("mode", "")).strip().upper() == "FIXED_RS":
+            main_leg = pos.get("main_leg")
+            if not main_leg:
+                return False
+            unreal_rs = 0.0
+            for key in ("main_leg", "hedge_leg"):
+                leg = pos.get(key)
+                if not leg:
+                    continue
+                epx = float(leg.get("entry_price") or 0.0)
+                ltp = float(leg.get("last_ltp") or epx)
+                qty = int(leg.get("qty") or 0)
+                if leg.get("side") == "BUY":
+                    unreal_rs += (ltp - epx) * qty
+                else:
+                    unreal_rs += (epx - ltp) * qty
+            net_pnl_rs = float(pos.get("realized_pnl", 0.0)) + unreal_rs
+            trig_rs = float(s1_pl.get("trigger_rs", 2000.0))
+            floor_rs = float(s1_pl.get("lock_floor_rs", 500.0))
+            prev_peak_rs = float(pos.get("peak_profit_rs") or 0.0)
+            peak_rs = max(prev_peak_rs, net_pnl_rs)
+            prev_floor = pos.get("profit_lock_floor_rs")
+            new_floor = float(prev_floor) if prev_floor is not None else None
+            if trig_rs > 0 and peak_rs >= trig_rs:
+                new_floor = max(new_floor, floor_rs) if new_floor is not None else floor_rs
+            with self.lock:
+                changed = (round(peak_rs, 2) != round(prev_peak_rs, 2)) or (new_floor != prev_floor)
+                pos["peak_profit_rs"] = round(peak_rs, 2)
+                if new_floor is not None:
+                    pos["profit_lock_floor_rs"] = round(new_floor, 2)
+                if changed:
+                    self._save_state()
+            if new_floor is not None and net_pnl_rs <= new_floor:
+                self.exit_position(pos["id"], reason=f"S1_PROFIT_LOCK_RS_{int(round(new_floor))}", manual=False)
+                return True
+            return False
+
         pl_cfg = self.defaults.get("profit_lock") or {}
         if not bool(pl_cfg.get("enabled", False)):
             return False
@@ -3518,11 +3677,129 @@ class LaxmiStrategyManager:
         self._push_sse_payload("health.updated", {"config_updated": True}, persist=False)
         return True, "Configuration updated.", snapshot
 
+    def reconcile_broker_positions(self) -> dict:
+        """
+        Read-only reconciliation comparing local open legs against broker net positions
+        (mConnect.get_net_position). Logs & emits SSE alerts on mismatches without mutating state.
+        """
+        now_ts = self._time_fn()
+        self._last_reconcile_ts = now_ts
+        now_iso = self._now_fn().isoformat()
+
+        if self.paper_trading:
+            rec = {"ok": True, "skipped": "PAPER_MODE", "checked_at": now_iso, "mismatches": []}
+            self.last_reconciliation = rec
+            return rec
+        if self._live_broker_block_reason() is not None:
+            rec = {"ok": True, "skipped": "BROKER_NOT_READY", "checked_at": now_iso, "mismatches": []}
+            self.last_reconciliation = rec
+            return rec
+        if not hasattr(self.mconnect, "get_net_position"):
+            rec = {"ok": True, "skipped": "NO_GET_NET_POSITION", "checked_at": now_iso, "mismatches": []}
+            self.last_reconciliation = rec
+            return rec
+
+        try:
+            resp = self.mconnect.get_net_position()
+            js = resp.json() if hasattr(resp, "json") else resp
+        except Exception as e:
+            msg = f"Broker reconciliation fetch error: {e}"
+            log.warning(f"[RECONCILE] {msg}")
+            rec = {"ok": False, "error": msg, "checked_at": now_iso, "mismatches": []}
+            self.last_reconciliation = rec
+            return rec
+
+        raw_data = (js or {}).get("data") if isinstance(js, dict) else js
+        rows = []
+        if isinstance(raw_data, dict):
+            rows = raw_data.get("net") or raw_data.get("day") or []
+        elif isinstance(raw_data, list):
+            rows = raw_data
+
+        broker_qty: dict[tuple[str, str], int] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            tsym = str(row.get("tradingsymbol") or "").strip().upper()
+            exch = str(row.get("exchange") or "NFO").strip().upper()
+            if not tsym:
+                continue
+            q_raw = row.get("net_quantity")
+            if q_raw is None:
+                q_raw = row.get("quantity")
+            try:
+                q = int(float(q_raw or 0))
+            except (TypeError, ValueError):
+                q = 0
+            if q != 0:
+                key = (exch, tsym)
+                broker_qty[key] = broker_qty.get(key, 0) + q
+
+        local_qty: dict[tuple[str, str], int] = {}
+        with self.lock:
+            for pos in self.positions.values():
+                for lkey in ("main_leg", "hedge_leg", "future_leg"):
+                    leg = pos.get(lkey)
+                    if not leg:
+                        continue
+                    tsym = str(leg.get("tradingsymbol") or "").strip().upper()
+                    exch = str(leg.get("exchange") or "NFO").strip().upper()
+                    if not tsym:
+                        continue
+                    q = int(leg.get("qty") or 0)
+                    signed_q = q if str(leg.get("side") or "BUY").upper() == "BUY" else -q
+                    if signed_q != 0:
+                        k = (exch, tsym)
+                        local_qty[k] = local_qty.get(k, 0) + signed_q
+
+        mismatches = []
+        all_keys = sorted(set(local_qty.keys()) | set(broker_qty.keys()))
+        for k in all_keys:
+            lq = local_qty.get(k, 0)
+            bq = broker_qty.get(k, 0)
+            if lq != bq:
+                kind = "MISSING_AT_BROKER" if (lq != 0 and bq == 0) else (
+                    "UNTRACKED_AT_BROKER" if (lq == 0 and bq != 0) else "QTY_MISMATCH"
+                )
+                mismatches.append({
+                    "exchange": k[0],
+                    "tradingsymbol": k[1],
+                    "local_qty": lq,
+                    "broker_qty": bq,
+                    "type": kind,
+                })
+
+        rec = {
+            "ok": len(mismatches) == 0,
+            "checked_at": now_iso,
+            "local_count": len(local_qty),
+            "broker_count": len(broker_qty),
+            "mismatches": mismatches,
+        }
+        with self.lock:
+            self.last_reconciliation = rec
+        if mismatches:
+            summary = "; ".join(
+                f"{m['exchange']}:{m['tradingsymbol']} local={m['local_qty']} broker={m['broker_qty']} ({m['type']})"
+                for m in mismatches
+            )
+            log.warning(f"[RECONCILE] Position mismatch detected: {summary}")
+            self._push_sse_payload("reconciliation.alert", {"checked_at": now_iso, "mismatches": mismatches}, persist=True)
+        else:
+            log.debug(f"[RECONCILE] Positions match broker ({len(local_qty)} open leg(s)).")
+        return rec
+
     def start(self) -> None:
         if self.running:
             return
         self.running = True
         self._stop_event.clear()
+
+        if not self.paper_trading and self._live_broker_block_reason() is None:
+            try:
+                self.reconcile_broker_positions()
+            except Exception as e:
+                log.warning(f"Startup broker reconciliation error: {e}")
 
         def _loop():
             log.info("Laxmi Strategy Monitor started.")
@@ -3571,7 +3848,9 @@ class LaxmiStrategyManager:
                     "realized_pnl": round(float(pos.get("realized_pnl", 0.0)), 2),
                     "runner_sl_price": pos.get("runner_sl_price"),
                     "peak_profit_pct": pos.get("peak_profit_pct"),
+                    "peak_profit_rs": pos.get("peak_profit_rs"),
                     "profit_lock_floor_pct": pos.get("profit_lock_floor_pct"),
+                    "profit_lock_floor_rs": pos.get("profit_lock_floor_rs"),
                     "multi_lot_stage": int(pos.get("multi_lot_stage", 0)),
                     "lots": int(pos.get("lots") or 1),
                     "legs": legs,
@@ -3597,5 +3876,6 @@ class LaxmiStrategyManager:
                 "positions": pos_rows,
                 "closed_trades": list(self.closed_trades_log),
                 "recent_orders": list(self.recent_orders_log),
+                "last_reconciliation": dict(self.last_reconciliation),
                 "latest_event_id": int(self._event_seq),
             }

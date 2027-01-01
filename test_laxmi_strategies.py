@@ -4346,3 +4346,220 @@ def test_catalog_refreshes_expiry_on_ist_day_rollover(base_cfg, tmp_path):
 
 
 
+
+
+def test_extract_execution_price_sell_uses_bid_minus_buffer_and_atp_helper():
+    from market_utils import extract_execution_price, extract_option_atp, round_down_to_tick
+
+    tick = {"last_price": 100.0, "depth": {"bid": [{"price": 99.0}], "ask": [{"price": 100.5}]}, "average_price": 95.0}
+    # SELL under BEST_BID must NOT sit passively at best_ask (100.5); must cross below best_bid
+    sell_best = extract_execution_price(tick, "SELL", "BEST_BID", tick_size=0.05, fallback_buffer_pct=0.005)
+    assert sell_best == round_down_to_tick(99.0 * 0.995, 0.05)
+    assert sell_best < 99.0
+    # SELL under MARKETABLE_IOC also applies buffer cushion below best_bid
+    sell_mkt = extract_execution_price(tick, "SELL", "MARKETABLE_IOC", tick_size=0.05, fallback_buffer_pct=0.015)
+    assert sell_mkt == round_down_to_tick(99.0 * 0.985, 0.05)
+    # BUY BEST_BID stays passive bid; BUY MARKETABLE_IOC crosses ask + buffer
+    assert extract_execution_price(tick, "BUY", "BEST_BID", 0.05, 0.005) == 99.0
+    assert extract_execution_price(tick, "BUY", "MARKETABLE_IOC", 0.05, 0.005) == 101.0
+
+    assert extract_option_atp(tick) == 95.0
+    assert extract_option_atp({"avg_price": 88.5}) == 88.5
+    assert extract_option_atp({"ohlc": {"average_price": 91.2}}) == 91.2
+    assert extract_option_atp({"last_price": 100.0}) == 0.0
+
+
+def test_escalating_exit_ladder_partial_fills_and_transient_ioc_no_permanent_halt(sample_csv, base_cfg, tmp_path, monkeypatch):
+    from market_utils import verify_order_fill_detail
+
+    base_cfg["defaults"]["paper_trading"] = False
+    base_cfg["strategy_1_auto_call"].update({"enabled": False, "hedge_enabled": False})
+
+    prices = {"ABB-EQ": 7400.0, "ABB26DECFUT": 7410.0, "ABB26DEC7400CE": 100.0}
+    mc = FakeMConnect(prices=prices)
+    # verify_order_fill_detail captures partial fill even when broker status is CANCELLED
+    mc.get_order_book = lambda: MockResp({
+        "status": "success",
+        "data": [{"order_id": "OID_P", "status": "CANCELLED", "filled_quantity": 125, "average_price": 98.5, "status_message": "IOC partial"}],
+    })
+    fqty, avg_px, st_msg, term = verify_order_fill_detail(mc, "OID_P", 99.0, 250)
+    assert fqty == 125 and avg_px == 98.5 and term is True and st_msg.startswith("PARTIAL_FILLED:125:")
+
+    t_now = [3000.0]
+    mgr = LaxmiStrategyManager(
+        mc,
+        base_cfg,
+        instrument_csv=sample_csv,
+        state_file=str(tmp_path / "escalate.json"),
+        now_fn=lambda: datetime(2027, 1, 1, 10, 15, tzinfo=IST),
+        time_fn=lambda: t_now[0],
+    )
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB", "strategy": "S1", "symbol": "ABB", "opt_type": "CE",
+        "fut_token": 58879, "fut_symbol": "ABB26DECFUT", "lots": 2, "lot_size": 125,
+        "capital_deployed": 25000.0, "realized_pnl": 0.0, "entry_ts": 2900.0, "entry_time": "10:10",
+        "main_leg": {
+            "exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05,
+            "opt_type": "CE", "side": "BUY", "lot_size": 125, "qty": 250, "entry_price": 100.0, "last_ltp": 100.0,
+        },
+        "hedge_leg": None,
+    }
+
+    # Simulate: step 1 IOC unfilled -> step 2 IOC partial fill (125 of 250) -> step 3 DAY fills remaining 125
+    calls = []
+
+    def fake_place(**kw):
+        calls.append((kw["validity"], kw["quantity"], kw["price"]))
+        if len(calls) == 1:
+            return False, "O1", 0.0, "IOC unfilled (CANCELLED: IOC)"
+        if len(calls) == 2:
+            return True, "O2", 98.5, "[LIVE] SELL 250 (PARTIAL_FILLED:125:IOC)"
+        return True, "O3", 98.0, "[LIVE] SELL 125 (COMPLETE)"
+
+    import laxmi_strategy_engine as eng
+    monkeypatch.setattr(eng, "place_strategy_order", fake_place)
+
+    ok, msg = mgr.exit_position("S1:ABB", reason="SL_TEST", manual=False)
+    assert ok and "S1:ABB" not in mgr.positions
+    assert [c[0] for c in calls] == ["IOC", "IOC", "DAY"]
+    assert [c[1] for c in calls] == [250, 250, 125]
+    # Strictly descending sell limits as buffer escalates 0.5% -> 1.5% -> 2.5%
+    assert calls[0][2] > calls[1][2] > calls[2][2]
+
+    # Transient IOC unfilled must NOT permanently halt urgent auto-exits
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB", "strategy": "S1", "symbol": "ABB", "opt_type": "CE",
+        "fut_token": 58879, "fut_symbol": "ABB26DECFUT", "lots": 1, "lot_size": 125,
+        "capital_deployed": 12500.0, "realized_pnl": 0.0, "entry_ts": 2900.0, "entry_time": "10:10",
+        "main_leg": {
+            "exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05,
+            "opt_type": "CE", "side": "BUY", "lot_size": 125, "qty": 125, "entry_price": 100.0, "last_ltp": 70.0,
+        },
+        "hedge_leg": None,
+    }
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (False, "OX", 0.0, "IOC unfilled (CANCELLED)"))
+    for i in range(4):
+        t_now[0] = 4000.0 + i * 35.0
+        ok_x, _ = mgr.exit_position("S1:ABB", reason="SL_RETRY", manual=False)
+        assert not ok_x
+    assert mgr._auto_exit_failures["S1:ABB"]["blocked"] is False
+    assert any(e.get("type") == "order.exit_retry" for e in mgr.get_events_since(0))
+
+
+def test_broker_position_reconciliation_startup_and_mismatch_alert(sample_csv, base_cfg, tmp_path):
+    base_cfg["defaults"]["paper_trading"] = False
+    base_cfg["defaults"]["broker_reconcile_interval_seconds"] = 300
+    prices = {"ABB-EQ": 7400.0, "ABB26DECFUT": 7410.0, "ABB26DEC7400CE": 100.0}
+    mc = FakeMConnect(prices=prices)
+    t_now = [5000.0]
+    mgr = LaxmiStrategyManager(
+        mc, base_cfg, instrument_csv=sample_csv, state_file=str(tmp_path / "rec.json"),
+        now_fn=lambda: datetime(2027, 1, 1, 10, 30, tzinfo=IST), time_fn=lambda: t_now[0],
+    )
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB", "strategy": "S1", "symbol": "ABB", "opt_type": "CE",
+        "fut_token": 58879, "fut_symbol": "ABB26DECFUT", "lots": 2, "lot_size": 125,
+        "capital_deployed": 25000.0, "realized_pnl": 0.0, "entry_ts": 4900.0, "entry_time": "10:25",
+        "main_leg": {
+            "exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05,
+            "opt_type": "CE", "side": "BUY", "lot_size": 125, "qty": 250, "entry_price": 100.0, "last_ltp": 100.0,
+        },
+        "hedge_leg": None,
+    }
+
+    mc.get_net_position = lambda: MockResp({"status": "success", "data": {"net": [{"exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "net_quantity": 250}]}})
+    rec_ok = mgr.reconcile_broker_positions()
+    assert rec_ok["ok"] is True and rec_ok["mismatches"] == []
+
+    # Simulate qty mismatch + untracked broker position
+    mc.get_net_position = lambda: MockResp({"status": "success", "data": {"net": [
+        {"exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "net_quantity": 125},
+        {"exchange": "NFO", "tradingsymbol": "HAL26DEC4000PE", "net_quantity": 150},
+    ]}})
+    t_now[0] += 305.0
+    mgr.evaluate_once()
+    assert mgr.last_reconciliation["ok"] is False
+    types = {m["tradingsymbol"]: m["type"] for m in mgr.last_reconciliation["mismatches"]}
+    assert types["ABB26DEC7400CE"] == "QTY_MISMATCH"
+    assert types["HAL26DEC4000PE"] == "UNTRACKED_AT_BROKER"
+    assert any(e.get("type") == "reconciliation.alert" for e in mgr.get_events_since(0))
+    # Safe read-only reconciliation must NOT delete local state
+    assert "S1:ABB" in mgr.positions
+
+
+def test_s1_fixed_rs_profit_lock_replaces_pct_lock_only_on_s1(sample_csv, base_cfg, tmp_path, monkeypatch):
+    import laxmi_strategy_engine as eng
+
+    base_cfg["defaults"]["profit_lock"] = {
+        "enabled": True, "breakeven_trigger_pct": 12.0, "breakeven_sl_multiplier": 1.02,
+        "peak_trail_trigger_pct": 15.0, "peak_trail_keep_frac": 0.55,
+    }
+    base_cfg["strategy_1_auto_call"]["profit_lock"] = {
+        "enabled": True, "mode": "FIXED_RS", "trigger_rs": 2000.0, "lock_floor_rs": 500.0,
+    }
+    prices = {"ABB-EQ": 7400.0, "ABB26DECFUT": 7410.0, "ABB26DEC7400CE": 100.0}
+    mc = FakeMConnect(prices=prices)
+    mgr = LaxmiStrategyManager(
+        mc, base_cfg, instrument_csv=sample_csv, state_file=str(tmp_path / "s1_rslock.json"),
+        now_fn=lambda: datetime(2027, 1, 1, 10, 15, tzinfo=IST),
+    )
+    monkeypatch.setattr(eng, "place_strategy_order", lambda **kw: (True, "OID_1", float(kw["price"]), "OK"))
+
+    # S1: 125 qty * +Rs.20 = +Rs.2,500 (>= 2,000 triggers Rs.500 lock)
+    mgr.positions["S1:ABB"] = {
+        "id": "S1:ABB", "strategy": "S1", "symbol": "ABB", "opt_type": "CE",
+        "fut_token": 58879, "fut_symbol": "ABB26DECFUT", "lots": 1, "lot_size": 125,
+        "capital_deployed": 12500.0, "realized_pnl": 0.0, "entry_ts": 1000.0, "entry_time": "10:00",
+        "main_leg": {
+            "exchange": "NFO", "tradingsymbol": "ABB26DEC7400CE", "token": 70131, "tick_size": 0.05,
+            "opt_type": "CE", "side": "BUY", "lot_size": 125, "qty": 125, "entry_price": 100.0, "last_ltp": 120.0,
+        },
+        "hedge_leg": None,
+    }
+    assert mgr._update_and_check_profit_lock(mgr.positions["S1:ABB"]) is False
+    assert mgr.positions["S1:ABB"]["profit_lock_floor_rs"] == 500.0
+    assert mgr.positions["S1:ABB"].get("runner_sl_price") is None  # % lock replaced on S1
+
+    # Drop to +Rs.500 (104.0 * 125 - 100 * 125 = +500) -> exits on S1_PROFIT_LOCK_RS_500
+    mgr.positions["S1:ABB"]["main_leg"]["last_ltp"] = 104.0
+    assert mgr._update_and_check_profit_lock(mgr.positions["S1:ABB"]) is True
+    assert "S1:ABB" not in mgr.positions
+
+    # S4 must STILL use percentage defaults.profit_lock (+12% -> 1.02x BE)
+    mgr.positions["S4:BANKNIFTY"] = {
+        "id": "S4:BANKNIFTY", "strategy": "S4", "symbol": "BANKNIFTY", "opt_type": "CE",
+        "fut_token": 0, "fut_symbol": "", "lots": 1, "lot_size": 30,
+        "capital_deployed": 3000.0, "realized_pnl": 0.0, "entry_ts": 1000.0, "entry_time": "12:30",
+        "main_leg": {
+            "exchange": "NFO", "tradingsymbol": "BANKNIFTY26DEC62500CE", "token": 99999, "tick_size": 0.05,
+            "opt_type": "CE", "side": "BUY", "lot_size": 30, "qty": 30, "entry_price": 100.0, "last_ltp": 113.0,
+        },
+    }
+    assert mgr._update_and_check_profit_lock(mgr.positions["S4:BANKNIFTY"]) is False
+    assert mgr.positions["S4:BANKNIFTY"]["runner_sl_price"] == 102.0
+    assert mgr.positions["S4:BANKNIFTY"].get("profit_lock_floor_rs") is None
+
+
+def test_s1_atp_option_lot_scaler_3_near_2_extended(sample_csv, base_cfg, tmp_path, monkeypatch):
+    base_cfg["strategy_1_auto_call"].update({
+        "atp_lot_scaling": True,
+        "atp_scale_max_ext_pct": 10.0,
+        "atp_scale_near_lots": 3,
+        "atp_scale_extended_lots": 2,
+        "max_lots_per_position": 3,
+        "max_capital_per_lot": 25000.0,
+    })
+    prices = {"ABB-EQ": 7405.0, "ABB26DECFUT": 7410.0, "ABB26DEC7400CE": 100.0}
+    mc = FakeMConnect(prices=prices)
+    mgr = LaxmiStrategyManager(mc, base_cfg, instrument_csv=sample_csv, state_file=str(tmp_path / "atp.json"))
+    exp = mgr.catalog.get_option_expiries("ABB")[0]
+
+    # Case 1: px=100 vs ATP=95 (+5.3% <= +10%) -> 3 lots
+    monkeypatch.setattr(mgr, "_get_live_quote", lambda exch, tsym, tok: ({"last_price": 100.0, "average_price": 95.0, "received_at": time.time()}, "WS"))
+    c1, _, _, lots1 = mgr._pick_s1_contract_for_expiry("ABB", "CE", 7405.0, ["ATM"], 2, 100000.0, 25000.0, True, exp)
+    assert c1 is not None and lots1 == 3
+
+    # Case 2: px=100 vs ATP=88 (+13.6% > +10%) -> 2 lots
+    monkeypatch.setattr(mgr, "_get_live_quote", lambda exch, tsym, tok: ({"last_price": 100.0, "average_price": 88.0, "received_at": time.time()}, "WS"))
+    c2, _, _, lots2 = mgr._pick_s1_contract_for_expiry("ABB", "CE", 7405.0, ["ATM"], 3, 100000.0, 25000.0, True, exp)
+    assert c2 is not None and lots2 == 2
